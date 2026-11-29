@@ -22,6 +22,8 @@ and every finding stays bound to the assets and HTTP traffic that prove it.
 
 [Quick start](#quick-start) · [Screenshots](#screenshots) · [How it works](#how-it-works) · [Install](#installation) · [Configuration](#configuration) · [Security](SECURITY.md)
 
+English | [日本語](README.ja.md)
+
 </div>
 
 ---
