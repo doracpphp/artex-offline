@@ -80,6 +80,17 @@ test("existing English and Turkish preferences and formatting are preserved", ()
   assert.equal(load({ languages: ["tr-TR"] }).api.locale, "tr");
 });
 
+test("Japanese browser tags and saved preference are detected", () => {
+  for (const tag of ["ja", "ja-JP", "JA-jp"]) {
+    assert.equal(load({ languages: [tag] }).api.locale, "ja");
+  }
+  const japanese = load({ saved: "ja", languages: ["zh-CN"] }).api;
+  assert.equal(japanese.locale, "ja");
+  assert.equal(japanese.intlLocale, "ja-JP");
+  assert.equal(japanese.t("Language"), "言語");
+  assert.equal(load({ saved: "invalid", languages: ["ja-JP"] }).api.locale, "ja");
+});
+
 test("switching persists the existing storage key and reloads once", () => {
   const state = load();
   state.api.setLocale("en");

@@ -5,8 +5,9 @@ components, module constants, toasts and non-React helpers; missing keys fall ba
 to English. Keep keys, `{name}` placeholders, HTML formatting tags, Go template
 actions and literal command/API examples intact when adding translations.
 
-The registered locales are English (`en`), Turkish (`tr`) and Simplified Chinese
-(`zh-CN`). The Preferences language control renders `LOCALES` directly. A saved
+The registered locales are English (`en`), Turkish (`tr`), Simplified Chinese
+(`zh-CN`) and Japanese (`ja`). The Preferences language control renders `LOCALES`
+directly. A saved
 `artex.locale` browser preference takes priority over browser language detection;
 otherwise an exact language tag, then its base language, is matched. Chinese
 browser variants use the available Simplified Chinese dictionary. Static export
@@ -21,6 +22,10 @@ Run `npm run test:i18n` and `npm run build:static` from `web/`. The dictionary
 checker covers every locale, checks literal call sites, requires matching keys
 including dynamic entries, and validates placeholders. Runtime tests exercise
 language detection, persistence, English fallback and prototype-safe lookups.
+
+The initial Japanese dictionary is a draft translation; review pass over the
+terminology (Tasks / Findings / Intent / Worker / Intercept…) is expected as with
+any first translation.
 
 The initial Simplified Chinese dictionary reuses Chinese wording from this
 repository's parent of commit `e233c02` (the English translation migration), with
