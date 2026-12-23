@@ -45,10 +45,48 @@ services:
       - keys:/app/keys
       - skills:/app/skills
 
-  artex-runner:
-    # The runner shares the panel's skills volume read-only into every worker.
+  # Docker requires volume subpaths to exist before the runner can mount them.
+  # Reuse the base file's pinned postgres image for this one-shot, networkless setup.
+  artex-data-init:
+    image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+    entrypoint: ["/bin/sh", "-c"]
+    command: ["mkdir -p /data/tasks /data/egress-audit"]
+    user: "0:0"
+    read_only: true
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - ALL
+    network_mode: none
     volumes:
+      - data:/data
+    restart: "no"
+
+  artex-runner:
+    depends_on:
+      artex-data-init:
+        condition: service_completed_successfully
+    # The task workspaces and audit logs must be the panel's own (the data volume),
+    # not the base file's ./data binds: otherwise files a worker writes never reach
+    # the panel, and uploads never reach the worker. Workers bind the volume's path
+    # inside the Docker VM, so the runner is told that path below.
+    volumes:
+      # The runner shares the panel's skills volume read-only into every worker.
       - skills:/app/skills:ro
+      - type: volume
+        source: data
+        target: /app/data/tasks
+        volume:
+          subpath: tasks
+      - type: volume
+        source: data
+        target: /app/data/egress-audit
+        volume:
+          subpath: egress-audit
+    environment:
+      ARTEX_HOST_WORKSPACE_ROOT: ${ARTEX_HOST_WORKSPACE_ROOT:-/var/lib/docker/volumes/${COMPOSE_PROJECT_NAME}_data/_data/tasks}
+      ARTEX_HOST_AUDIT_ROOT: ${ARTEX_HOST_AUDIT_ROOT:-/var/lib/docker/volumes/${COMPOSE_PROJECT_NAME}_data/_data/egress-audit}
+      ARTEX_HOST_KEYS_ROOT: ${ARTEX_HOST_KEYS_ROOT:-/var/lib/docker/volumes/${COMPOSE_PROJECT_NAME}_keys/_data}
 
 volumes:
   data:

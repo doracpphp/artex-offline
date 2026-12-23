@@ -378,14 +378,6 @@ RUN chmod 0711 /app \
     && chmod +x /app/artex /app/start.sh /app/offline-firewall.sh \
     && mkdir -p -m 0700 /app/keys \
     && chmod 0711 /root
-# A passwd entry for the agents' executor (server/execpriv.go: uid/gid 10001).
-# Without one, every tool that looks up the current user fails for agents: ssh
-# ("No user exists for uid 10001"), smbclient -N (an empty user name the server
-# rejects), whoami, Python's getpass. The home is the executor home the server
-# prepares under the data directory; ssh reads ~/.ssh from here, not from $HOME.
-RUN groupadd --system --gid 10001 artex-exec \
-    && useradd --system --uid 10001 --gid 10001 --no-create-home \
-         --home-dir /app/data/exec-home --shell /usr/sbin/nologin artex-exec
 # No setuid or setgid programs (su, passwd, mount, bbot's chrome_sandbox, ...): an
 # agent process runs as the executor and must not regain root through one, even
 # when the container runs without docker-compose.yml's no-new-privileges.

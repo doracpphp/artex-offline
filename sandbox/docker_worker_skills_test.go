@@ -258,7 +258,7 @@ func TestWorkerSkipsRunnerSkillsSourceWithColon(t *testing.T) {
 // worker sees different skills than the Skill tool lists.
 func TestComposeRunnerSharesPanelSkills(t *testing.T) {
 	type service struct {
-		Volumes []string
+		Volumes []any // short syntax strings, or long syntax mappings
 	}
 	load := func(file string) map[string]service {
 		raw, err := os.ReadFile("../" + file)
@@ -273,7 +273,8 @@ func TestComposeRunnerSharesPanelSkills(t *testing.T) {
 	}
 	skillsMount := func(svc service) (src, opts string, ok bool) {
 		for _, v := range svc.Volumes {
-			if parts := strings.Split(v, ":"); len(parts) >= 2 && parts[1] == WorkerSkillsDir {
+			short, _ := v.(string)
+			if parts := strings.Split(short, ":"); len(parts) >= 2 && parts[1] == WorkerSkillsDir {
 				return parts[0], strings.Join(parts[2:], ":"), true
 			}
 		}

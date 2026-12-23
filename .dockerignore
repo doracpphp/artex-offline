@@ -27,3 +27,5 @@ bench/seed_v2.sh
 wordlists/.cache
 wordlists/upstream
 wordlists/seclists
+# offline knowledge pack build workspace: holds the pack signing key
+kb-build

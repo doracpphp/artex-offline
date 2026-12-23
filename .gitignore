@@ -80,3 +80,6 @@ benchmark-results/
 
 # ignore local docker compose override
 /docker-compose.override.yml
+
+# offline knowledge pack build workspace (signing key, source mirrors, packs)
+/kb-build/
