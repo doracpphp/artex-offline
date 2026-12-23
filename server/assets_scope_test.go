@@ -47,7 +47,7 @@ func TestCreateCompanyRejectsNormalizedDuplicateWithoutChangingScope(t *testing.
 	name := fmt.Sprintf("HTTP Strict Company %d", stamp)
 	companyID, _, _, _, _, err := m.pg.Companies().CreateCompanyWithScope(name, "", []db.ScopeInput{
 		{Kind: "domain", Value: fmt.Sprintf("existing-%d.example", stamp)},
-	}, "test")
+	}, "test", true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,6 +204,15 @@ func TestListAssetsClassifiesValidationAndDatabaseErrors(t *testing.T) {
 	s.listAssets(rec, req)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("invalid DSL status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	for _, dsl := range []string{"port=99999999999", "status_code>-2147483649"} {
+		req = httptest.NewRequest(http.MethodGet, "/api/assets?dsl="+url.QueryEscape(dsl), nil)
+		rec = httptest.NewRecorder()
+		s.listAssets(rec, req)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "value out of range") {
+			t.Fatalf("%s: status=%d body=%s", dsl, rec.Code, rec.Body.String())
+		}
 	}
 
 	if err := m.pg.Close(); err != nil {

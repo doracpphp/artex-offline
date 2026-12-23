@@ -12,14 +12,16 @@ package agent
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
-	"log"
+	"iter"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
-	"regexp"
 	"strings"
 	"time"
 
@@ -29,12 +31,15 @@ import (
 	acperm "github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/norma/transcript"
+	"github.com/doracpphp/artex-offline/llmpolicy"
 	"github.com/doracpphp/artex-offline/llmrec"
 	"github.com/doracpphp/artex-offline/offline"
 )
 
 // Config describes the LLM backend resolved from the environment.
 type Config struct {
+	// Zero Options preserves legacy behavior. Explicit options enable affinity.
+	llmpolicy.Options
 	Format  llm.Format
 	BaseURL string
 	APIKey  string
@@ -69,6 +74,9 @@ type Config struct {
 	// losing live progress / live token counts during the run. Mapped to
 	// agentcore.Options.NonStreaming = !Stream.
 	Stream bool
+	// RequestTimeout overrides both LLM stall timers. Zero inherits the
+	// separate server defaults. A negative value disables both timers.
+	RequestTimeout time.Duration
 	// MaxTokens is the per-reply output cap (tokens). 0 = don't send the field and let
 	// the server default decide (historical behavior). Unlike ContextWindowK, which is
 	// the model's total capacity used only locally to size compaction thresholds and
@@ -82,13 +90,13 @@ type Config struct {
 	// max_tokens outright with unsupported_parameter, while most compatible gateways
 	// accept only the former — so no auto-detection; the user picks per endpoint.
 	MaxTokensField string
-	// SessionHeaderKey, when non-empty, makes every LLM request carry a custom HTTP
-	// header named by this value, with the [current session's session id] as its value
-	// (chat session = conv-<id>, worker = exp<x>-worker-i<intent>, etc.; see
-	// WorkerSessionID). Used by gateways that do prompt caching / sticky routing keyed
-	// on a session-id header. Empty = don't send. The value is attached to the request
-	// context via transcript.WithSessionID and read by the RoundTripper, so even a
-	// shared provider emits different header values per session.
+	// ExtraBody adds top-level fields to OpenAI Responses requests. Empty means
+	// the provider sends its normal request unchanged.
+	ExtraBody string
+	// SessionHeaderKey names the header used in custom mode; its value is the
+	// current logical session ID (or a recovered routing binding). Auto mode
+	// resolves endpoint defaults, and off sends no session header. A nonempty
+	// legacy key with zero Options keeps the original header transport.
 	SessionHeaderKey string
 	// UserAgent, when non-empty, overrides the User-Agent header on every outbound
 	// LLM request built from this config. Empty = don't set it, leaving the Go/Norma
@@ -100,6 +108,16 @@ type Config struct {
 	// global policy → built-in default, resolved server-side). See RetryConfig for
 	// the per-layer semantics; zero values = fully inherit the built-in defaults.
 	Retry RetryConfig
+	// HTTPTransport, when non-nil, is the base transport of the HTTP client built
+	// from this config, in place of a clone of http.DefaultTransport. Proxy is
+	// then not applied: the transport carries its own. The server's connection
+	// test sets it to dial through its model URL guard.
+	HTTPTransport http.RoundTripper
+	// RedirectPolicy, when non-nil, vets each redirect that HTTP client follows.
+	// An interface rather than a func field keeps Config comparable.
+	RedirectPolicy interface {
+		CheckRedirect(req *http.Request, via []*http.Request) error
+	}
 }
 
 // RetryConfig holds the retry parameters that travel with one LLM config. The
@@ -159,13 +177,13 @@ const DefaultOllamaBaseURL = "http://127.0.0.1:11434/v1"
 const ollamaPlaceholderKey = "ollama"
 
 // normalizeOllamaBaseURL maps whatever the operator typed onto the /v1 root the
-// OpenAI-compatible provider expects: it strips a pasted "/chat/completions"
-// suffix, an empty value becomes the local default, and a missing "/v1" is
-// appended so the natural "http://host:11434" also works. Shared by the saved
-// profile path (ConfigFrom) and the environment path (FromEnv): both used to
-// differ, and only the profile path normalized.
+// OpenAI-compatible provider expects: it trims trailing slashes, strips a pasted
+// "/chat/completions" suffix, an empty value becomes the local default, and a
+// missing "/v1" is appended so the natural "http://host:11434" also works.
+// Shared by the saved profile path (ConfigFrom) and the environment path
+// (FromEnv): both used to differ, and only the profile path normalized.
 func normalizeOllamaBaseURL(raw string) string {
-	b := strings.TrimRight(strings.TrimSuffix(strings.TrimSpace(raw), "/chat/completions"), "/")
+	b := strings.TrimRight(strings.TrimSuffix(strings.TrimRight(strings.TrimSpace(raw), "/ "), "/chat/completions"), "/")
 	if b == "" {
 		return DefaultOllamaBaseURL
 	}
@@ -248,6 +266,11 @@ func compactionConfig(windowTokens int) *compaction.Config {
 	return &compaction.Config{ContextWindow: windowTokens}
 }
 
+// defaultOpenAIResponsesModel is the model used by the openai-responses format
+// when none is set. OpenAI shuts gpt-5 down on 2026-12-11 and lists
+// gpt-6.2-sol as its replacement (platform deprecations page).
+const defaultOpenAIResponsesModel = "gpt-6.2-sol"
+
 // FromEnv resolves the LLM provider config:
 //
 //	ARTEX_LLM_PROVIDER = anthropic|openai|openai-responses|ollama (default: inferred from keys)
@@ -292,7 +315,7 @@ func FromEnv() (Config, bool) {
 		c.Format = llm.FormatOpenAIResponses
 		c.APIKey = oaiKey
 		if c.Model == "" {
-			c.Model = "gpt-5"
+			c.Model = defaultOpenAIResponsesModel
 		}
 	case "ollama":
 		c.Format = FormatOllama
@@ -350,7 +373,7 @@ func ConfigFrom(provider, model, baseURL, apiKey, proxy string) Config {
 		// provider appends "/responses"; tolerate a full endpoint URL.
 		c.BaseURL = strings.TrimRight(strings.TrimSuffix(c.BaseURL, "/responses"), "/")
 		if c.Model == "" {
-			c.Model = "gpt-5"
+			c.Model = defaultOpenAIResponsesModel
 		}
 	case "ollama":
 		c.Format = FormatOllama
@@ -403,13 +426,44 @@ func (c Config) Provider() string {
 	return "anthropic"
 }
 
+// sameOriginRedirect keeps a model client on the origin it was configured with.
+// A cross-origin hop is returned as the final response (3xx) instead of being
+// followed, so the request body and credential headers are never replayed at a
+// different host.
+func sameOriginRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) == 0 {
+		return nil
+	}
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	origin := via[0].URL
+	if !strings.EqualFold(req.URL.Scheme, origin.Scheme) || !strings.EqualFold(req.URL.Host, origin.Host) {
+		return http.ErrUseLastResponse
+	}
+	return nil
+}
+
 // NewProvider builds an llm.Provider from the config. When a rate is set, the
 // limiter lives on the single provider instance — so planner + all workers +
 // main agent (which share this provider) are bounded by one shared rate limit.
 func (c Config) NewProvider() (llm.Provider, error) {
-	client, err := quotaAwareHTTPClient(c.Proxy, c.SessionHeaderKey, c.UserAgent)
+	sessionHeader := c.SessionHeaderKey
+	if c.Options != (llmpolicy.Options{}) {
+		sessionHeader = "" // Affinity owns the header only after explicit opt-in.
+	}
+	client, err := c.quotaAwareHTTPClient(sessionHeader)
 	if err != nil {
 		return nil, err
+	}
+	if c.RedirectPolicy != nil {
+		client.CheckRedirect = c.RedirectPolicy.CheckRedirect
+	} else {
+		// Model requests carry credentials (API key header, Anthropic's custom
+		// credential header, provider keys in bodies). Refuse any redirect that
+		// leaves the configured origin so a 30x cannot replay them at another
+		// host; same-origin redirects still work.
+		client.CheckRedirect = sameOriginRedirect
 	}
 	wireFormat := c.Format
 	baseURL := c.BaseURL
@@ -439,6 +493,21 @@ func (c Config) NewProvider() (llm.Provider, error) {
 		client.Transport = qt
 		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	}
+	if wireFormat == llm.FormatOpenAI {
+		// Keep the compatibility layer outside quotaAwareTransport so the LLM
+		// recorder still captures the provider's raw response body.
+		client.Transport = openAIContentCompatTransport{base: client.Transport}
+	}
+	extraBody, err := ParseExtraBody(c.ExtraBody)
+	if err != nil {
+		return nil, err
+	}
+	if len(extraBody) > 0 {
+		if wireFormat != llm.FormatOpenAIResponses {
+			return nil, errors.New("extra arguments require the OpenAI Responses format")
+		}
+		client.Transport = extraBodyTransport{base: client.Transport, extraBody: extraBody}
+	}
 	lc := llm.Config{
 		Format:     wireFormat,
 		BaseURL:    baseURL,
@@ -464,46 +533,100 @@ func (c Config) NewProvider() (llm.Provider, error) {
 	if c.RatePerSecond > 0 || c.RatePerMinute > 0 {
 		lc.RateLimit = &llm.RateLimit{PerSecond: c.RatePerSecond, PerMinute: c.RatePerMinute}
 	}
-	return llm.NewProvider(lc)
+	if c.Options == (llmpolicy.Options{}) {
+		return llm.NewProvider(lc)
+	}
+	_, err = attachAffinity(client, &lc, c)
+	if err != nil {
+		return nil, err
+	}
+	inner, err := llm.NewProvider(lc)
+	if err != nil {
+		return nil, err
+	}
+	return &affinityProvider{inner: inner}, nil
 }
 
-// IsQuotaExhaustedMessage deliberately recognizes only explicit balance,
-// billing, credit, or quota-exhaustion signals. Generic 429/rate-limit text,
-// authentication failures, network errors, and server failures are excluded.
-var nonFailoverHTTPStatus = regexp.MustCompile(`(?:status(?:\s+code)?|http(?:\s+status)?)\s*[=:]?\s*(?:401|403|5\d\d)\b`)
-var transientQuotaLimit = regexp.MustCompile(`(?i)(?:\b(?:rpm|tpm|rpd|qps)\b|quota[_\s-]*metric|rate[_\s-]*limit|too many requests|(?:requests?|tokens?)\s+(?:per|/)\s*(?:second|minute)|(?:per|/)\s*(?:second|minute)\s+(?:requests?|tokens?)|generate[_\s-]*requests[_\s-]*per[_\s-]*(?:minute|second)|tokens?[_\s-]*per[_\s-]*(?:minute|second))`)
-
+// IsQuotaExhaustedMessage reports explicit balance, billing, credit, or
+// quota-exhaustion signals; see llmpolicy.IsQuotaExhaustedMessage.
 func IsQuotaExhaustedMessage(message string) bool {
-	message = strings.ToLower(message)
-	// Authentication/authorization and provider-side 5xx failures never rotate,
-	// even when a gateway happens to echo a quota-looking phrase in the body.
-	if nonFailoverHTTPStatus.MatchString(message) {
-		return false
+	return llmpolicy.IsQuotaExhaustedMessage(message)
+}
+
+// ParseExtraBody accepts only additional request fields, not fields that ARTEX
+// itself owns when constructing a Responses API call.
+func ParseExtraBody(raw string) (map[string]json.RawMessage, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
 	}
-	// Provider APIs frequently describe an ordinary rate limit as "quota
-	// exceeded", especially Google-style responses containing a quota metric.
-	// These limits recover with time and must stay on the current provider.
-	if transientQuotaLimit.MatchString(message) {
-		return false
+	if len(raw) > 4096 {
+		return nil, errors.New("extra arguments exceed 4096 bytes")
 	}
-	markers := []string{
-		"insufficient_quota", "quota_exceeded", "quota exceeded", "quota exhausted",
-		"exceeded your current quota", "billing_hard_limit_reached",
-		"billing hard limit", "billing_not_active", "credit balance", "insufficient credit",
-		"insufficient balance", "balance is too low", "payment required", "status 402",
-		"insufficient funds", "out of credit", "credit used up", "in arrears",
+	var extra map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &extra); err != nil || extra == nil {
+		return nil, errors.New("extra arguments must be a JSON object")
 	}
-	for _, marker := range markers {
-		if strings.Contains(message, marker) {
-			return true
+	for key := range extra {
+		switch key {
+		case "model", "input", "instructions", "tools", "tool_choice", "stream", "store", "prompt_cache_key", "max_output_tokens", "previous_response_id", "conversation":
+			return nil, fmt.Errorf("extra arguments cannot replace %q", key)
 		}
 	}
-	// gRPC RESOURCE_EXHAUSTED is overloaded for both account quota and ordinary
-	// request-rate limiting. Preserve it as an explicit exhaustion signal only
-	// when the same error does not identify a transient rate limit.
-	return strings.Contains(message, "resource_exhausted") &&
-		!strings.Contains(message, "rate limit") &&
-		!strings.Contains(message, "too many requests")
+	return extra, nil
+}
+
+func mergeExtraBody(req *http.Request, extra map[string]json.RawMessage) (*http.Request, error) {
+	if req.Method != http.MethodPost || !strings.HasSuffix(req.URL.Path, "/responses") {
+		return req, nil
+	}
+	if req.Body == nil {
+		return nil, errors.New("Responses request has no body")
+	}
+	raw, err := io.ReadAll(req.Body)
+	_ = req.Body.Close()
+	if err != nil {
+		return nil, fmt.Errorf("read Responses request: %w", err)
+	}
+	var body map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &body); err != nil || body == nil {
+		return nil, errors.New("Responses request is not a JSON object")
+	}
+	for key, value := range extra {
+		if current, exists := body[key]; exists {
+			var a, b bytes.Buffer
+			_ = json.Compact(&a, current)
+			_ = json.Compact(&b, value)
+			if !bytes.Equal(a.Bytes(), b.Bytes()) {
+				return nil, fmt.Errorf("extra arguments cannot replace request field %q", key)
+			}
+			continue // a same-origin redirect may resend an already-merged body
+		}
+		body[key] = value
+	}
+	merged, err := json.Marshal(body)
+	if err != nil {
+		return nil, fmt.Errorf("encode Responses request: %w", err)
+	}
+	copy := req.Clone(req.Context())
+	copy.Body = io.NopCloser(bytes.NewReader(merged))
+	copy.ContentLength = int64(len(merged))
+	copy.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(merged)), nil }
+	return copy, nil
+}
+
+// extraBodyTransport merges profile fields before the inner transport records
+// or sends a Responses request. The inner transport is already configured.
+type extraBodyTransport struct {
+	base      http.RoundTripper
+	extraBody map[string]json.RawMessage
+}
+
+func (t extraBodyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	req, err := mergeExtraBody(req, t.extraBody)
+	if err != nil {
+		return nil, err
+	}
+	return t.base.RoundTrip(req)
 }
 
 // quotaAwareTransport preserves Norma's normal retry behavior except for a 429
@@ -589,7 +712,22 @@ func requestBodySnapshot(req *http.Request) string {
 	return string(b)
 }
 
-func quotaAwareHTTPClient(proxy, sessionHeaderKey, userAgent string) (*http.Client, error) {
+// ResponseTimeouts returns the header and idle limits for this profile.
+// The server also uses the header limit on its own guarded transport.
+// Precedence: the profile's RequestTimeout, then ARTEX_LLM_REQUEST_TIMEOUT
+// (one bound for both), then the separate header and idle settings.
+func (c Config) ResponseTimeouts() (header, idle time.Duration) {
+	if c.RequestTimeout == 0 {
+		if timeout := LLMRequestTimeout(); timeout > 0 {
+			return timeout, timeout
+		}
+		return LLMResponseHeaderTimeout(), LLMStreamIdleTimeout()
+	}
+	timeout := max(c.RequestTimeout, 0)
+	return timeout, timeout
+}
+
+func (c Config) quotaAwareHTTPClient(sessionHeaderKey string) (*http.Client, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	// Offline / local-LLM-only: pin every LLM dial to a local address. Control
 	// runs after name resolution with the concrete IP, so this is the final
@@ -602,20 +740,27 @@ func quotaAwareHTTPClient(proxy, sessionHeaderKey, userAgent string) (*http.Clie
 			Control:   offline.GuardDial,
 		}).DialContext
 	}
-	proxy = strings.TrimSpace(proxy)
+	ApplyLLMTransportTimeouts(transport)
+	proxy := strings.TrimSpace(c.Proxy)
 	if proxy == "" {
 		transport.Proxy = nil // empty = direct; no fallback to the HTTP_PROXY/HTTPS_PROXY env vars
 	} else {
+		// Validation errors reach API responses and logs: never quote the
+		// proxy address, its scheme, or url.Parse's raw error (which quotes
+		// its input), since the URL may carry credentials.
 		proxyURL, err := url.Parse(proxy)
 		if err != nil {
-			return nil, fmt.Errorf("llm: invalid proxy %q: %w", proxy, err)
+			return nil, errors.New("llm: proxy address is not a valid URL")
 		}
 		switch proxyURL.Scheme {
 		case "http", "https", "socks5":
 		case "":
-			return nil, fmt.Errorf("llm: proxy %q missing scheme (use http://, https:// or socks5://)", proxy)
+			return nil, errors.New("llm: proxy address is missing a scheme (use http://, https://, or socks5://)")
 		default:
-			return nil, fmt.Errorf("llm: unsupported proxy scheme %q (use http, https or socks5)", proxyURL.Scheme)
+			return nil, errors.New("llm: unsupported proxy scheme (use http, https, or socks5)")
+		}
+		if proxyURL.Host == "" {
+			return nil, errors.New("llm: proxy address is missing a host")
 		}
 		// Offline mode refuses any LLM proxy. The dial guard can only check the
 		// proxy's own address, and even a local proxy forwards to whatever
@@ -627,7 +772,17 @@ func quotaAwareHTTPClient(proxy, sessionHeaderKey, userAgent string) (*http.Clie
 		}
 		transport.Proxy = http.ProxyURL(proxyURL)
 	}
-	return &http.Client{Transport: quotaAwareTransport{base: transport, sessionHeaderKey: strings.TrimSpace(sessionHeaderKey), userAgent: strings.TrimSpace(userAgent)}}, nil
+	header, idle := c.ResponseTimeouts()
+	base := c.HTTPTransport
+	if base == nil {
+		transport.ResponseHeaderTimeout = header
+		base = transport
+	}
+	return &http.Client{Transport: quotaAwareTransport{
+		base:             newLLMTimeoutTransport(base, header, idle),
+		sessionHeaderKey: strings.TrimSpace(sessionHeaderKey),
+		userAgent:        strings.TrimSpace(c.UserAgent),
+	}}, nil
 }
 
 // MaxUserAgentLen bounds a custom User-Agent value. Generous for real UA strings
@@ -663,22 +818,23 @@ func logTestConnection(c Config, capt *llmrec.Capture) {
 	attempts := capt.Attempts()
 	if c.Format == FormatBedrockGateway {
 		if len(attempts) == 0 {
-			log.Print("[llm-test] bedrock-gateway — no HTTP request was sent")
+			slog.Warn("[llm-test] bedrock-gateway: no HTTP request was sent")
 			return
 		}
 		for i, a := range attempts {
-			log.Printf("[llm-test] bedrock-gateway — attempt %d/%d HTTP %d", i+1, len(attempts), a.Status)
+			slog.Info("[llm-test] bedrock-gateway attempt", "attempt", i+1, "attempts", len(attempts), "status", a.Status)
 		}
 		return
 	}
 	if len(attempts) == 0 {
-		log.Printf("[llm-test] %s / %s @ %s — no HTTP request was ever sent (config resolution or connection setup failed)",
-			c.Provider(), c.Model, c.BaseURL)
+		slog.Warn("[llm-test] no HTTP request was ever sent (config resolution or connection setup failed)",
+			"provider", c.Provider(), "model", c.Model, "base_url", c.BaseURL)
 		return
 	}
 	for i, a := range attempts {
-		log.Printf("[llm-test] %s / %s @ %s — attempt %d/%d HTTP %d\nresponse body: %s",
-			c.Provider(), c.Model, c.BaseURL, i+1, len(attempts), a.Status, clipBody(a.Body))
+		slog.Info("[llm-test] connection attempt",
+			"provider", c.Provider(), "model", c.Model, "base_url", c.BaseURL,
+			"attempt", i+1, "attempts", len(attempts), "status", a.Status, "response_body", clipBody(a.Body))
 	}
 }
 
@@ -735,14 +891,18 @@ func TestConnection(ctx context.Context, c Config) (time.Duration, string, error
 	// budget to emit OK cleanly (finish=stop).
 	// EscalateMaxTokens stays false: don't raise the cap and retry on truncation, to
 	// avoid burning tokens in a resume loop.
+	probe := &connTestProvider{inner: prov}
 	reply, err := agentcore.Run(ctx, agentcore.Options{
-		Provider:       prov,
+		Provider:       probe,
 		SystemPrompt:   []string{"You are a connection test. Just output the two characters OK — no thinking, no explanation, nothing else."},
 		Tools:          []actool.CoreTool{}, // not nil: nil means the SDK's unconfined file and shell tools
 		PermissionMode: acperm.ModeBypass,
 		MaxTurns:       1,
 		MaxTokens:      8192,
 		NonStreaming:   !c.Stream, // use this profile's real send/receive mode for the connection test
+		// Without this the SDK still adds TaskOutput/TaskStop/TaskList/Monitor, and
+		// some models answer the test with a call to one of them instead of OK.
+		DisableBackgroundTasks: true,
 	}, "ping")
 	lat := time.Since(start)
 	if err != nil {
@@ -751,9 +911,21 @@ func TestConnection(ctx context.Context, c Config) (time.Duration, string, error
 			if len(attempts) > 0 && attempts[len(attempts)-1].Status >= 400 {
 				return lat, "", fmt.Errorf("Bedrock gateway returned HTTP %d", attempts[len(attempts)-1].Status)
 			}
+			// Only adapter-generated errors are shown; transport errors may carry
+			// gateway-supplied text.
+			var gwErr *bedrockGatewayError
+			if errors.As(err, &gwErr) {
+				return lat, "", gwErr
+			}
 			return lat, "", fmt.Errorf("Bedrock gateway connection failed")
 		}
 		return lat, "", err
+	}
+	// Reject tool-call replies (#526): the connection test asks for plain text
+	// with no tools; a model answering with a tool call or tool_calls/tool_use
+	// finish reason must not be reported as Connected even if it also emitted text.
+	if probe.sawToolCall || isToolCallStopReason(probe.stopReason) {
+		return lat, "", fmt.Errorf("the model returned a tool call instead of a text reply (finish_reason=%q)", probe.stopReason)
 	}
 	// err==nil is not enough: requests that go through while the model emits nothing
 	// at all really happen (thinking burned the whole budget, the body got swallowed
@@ -762,7 +934,86 @@ func TestConnection(ctx context.Context, c Config) (time.Duration, string, error
 	// the discrepancy this check eliminates. No visible body = fail.
 	reply = strings.TrimSpace(reply)
 	if reply == "" {
-		return lat, "", fmt.Errorf("the model returned no content (the request went through, but no text was returned)")
+		return lat, "", emptyReplyError(probe)
 	}
 	return lat, reply, nil
+}
+
+// emptyReplyError explains a completed call whose visible text was empty.
+// Reasoning-only replies and a length stop are named so a thinking model that
+// exhausted its budget is not reported as a transport failure.
+func emptyReplyError(p *connTestProvider) error {
+	reason := strings.TrimSpace(p.stopReason)
+	if p.sawThinking {
+		switch reason {
+		case "max_tokens", "length":
+			return fmt.Errorf("the model returned reasoning and no visible content (finish_reason=%q); the token budget was consumed before it wrote a reply", reason)
+		case "":
+			return fmt.Errorf("the model returned reasoning and no visible content")
+		default:
+			return fmt.Errorf("the model returned reasoning and no visible content (finish_reason=%q)", reason)
+		}
+	}
+	if reason != "" {
+		return fmt.Errorf("the model returned no content (finish_reason=%q)", reason)
+	}
+	return fmt.Errorf("the model returned no content (the request went through, but no text was returned)")
+}
+
+// connTestProvider observes the raw provider response during TestConnection so
+// tool-call replies and tool_calls/tool_use stop reasons are rejected (#526).
+type connTestProvider struct {
+	inner       llm.Provider
+	sawToolCall bool
+	sawThinking bool
+	stopReason  string
+}
+
+func (p *connTestProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(yield func(llm.StreamEvent, error) bool) {
+		for ev, err := range p.inner.Stream(ctx, req) {
+			if err == nil {
+				if ev.Type == llm.SEToolUseStart {
+					p.sawToolCall = true
+				}
+				if ev.Type == llm.SEThinkingDelta && ev.Text != "" {
+					p.sawThinking = true
+				}
+				if ev.StopReason != "" {
+					p.stopReason = ev.StopReason
+				}
+			}
+			if !yield(ev, err) {
+				return
+			}
+		}
+	}
+}
+
+func (p *connTestProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	msg, stopReason, usage, err := p.inner.Complete(ctx, req)
+	if err == nil {
+		if len(msg.ToolUses()) > 0 {
+			p.sawToolCall = true
+		}
+		for _, b := range msg.Content {
+			if b.Type == llm.BlockThinking && b.Thinking != "" {
+				p.sawThinking = true
+				break
+			}
+		}
+		if stopReason != "" {
+			p.stopReason = stopReason
+		}
+	}
+	return msg, stopReason, usage, err
+}
+
+func isToolCallStopReason(stopReason string) bool {
+	switch strings.ToLower(strings.TrimSpace(stopReason)) {
+	case "tool_use", "tool_calls":
+		return true
+	default:
+		return false
+	}
 }

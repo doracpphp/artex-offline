@@ -1,6 +1,9 @@
 package traffic
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestValidateProxyURL(t *testing.T) {
 	ok := []string{
@@ -23,6 +26,43 @@ func TestValidateProxyURL(t *testing.T) {
 	for _, raw := range bad {
 		if _, err := ValidateProxyURL(raw); err == nil {
 			t.Errorf("ValidateProxyURL(%q) expected error, got nil", raw)
+		}
+	}
+}
+
+func TestValidateProxyURLAddsSchemeDefaultPort(t *testing.T) {
+	for raw, want := range map[string]string{
+		"http://proxy.example":    "proxy.example:80",
+		"https://proxy.example":   "proxy.example:443",
+		"socks5://proxy.example":  "proxy.example:1080",
+		"http://proxy.example:81": "proxy.example:81",
+	} {
+		u, err := ValidateProxyURL(raw)
+		if err != nil {
+			t.Fatalf("ValidateProxyURL(%q): %v", raw, err)
+		}
+		if u.Host != want {
+			t.Errorf("ValidateProxyURL(%q).Host = %q, want %q", raw, u.Host, want)
+		}
+	}
+}
+
+// Validation errors reach the PUT /api/settings response and logs: they never
+// quote the address, which may carry a password.
+func TestValidateProxyURLErrorsOmitAddress(t *testing.T) {
+	for _, raw := range []string{
+		"http://user:pw-secret@",                // no host
+		"user:pw-secret@proxy.example:3128",     // no scheme, parsed as scheme "user"
+		"http://user:pw-secret@bad host:3128",   // url.Parse error, which quotes its input
+		"ftp://user:pw-secret@proxy.example:21", // unsupported scheme
+		"//user:pw-secret@proxy.example:3128",   // no scheme
+	} {
+		_, err := ValidateProxyURL(raw)
+		if err == nil {
+			t.Fatalf("ValidateProxyURL(%q) expected error", raw)
+		}
+		if strings.Contains(err.Error(), "pw-secret") || strings.Contains(err.Error(), "user") {
+			t.Fatalf("ValidateProxyURL(%q) error quotes the address: %v", raw, err)
 		}
 	}
 }
@@ -55,6 +95,22 @@ func TestSetUpstreamProxyStoreClear(t *testing.T) {
 	}
 	if got := tr.upstream.Load(); got != nil {
 		t.Fatalf("invalid set mutated upstream to %v, want nil", got)
+	}
+}
+
+func TestUsesUpstreamProxyRequiresEffectiveNormalizedSetting(t *testing.T) {
+	tr := &Traffic{}
+	if !tr.UsesUpstreamProxy("") {
+		t.Fatal("direct recorder did not match empty setting")
+	}
+	if err := tr.SetUpstreamProxy("https://user:pass@proxy.example"); err != nil {
+		t.Fatal(err)
+	}
+	if !tr.UsesUpstreamProxy("https://user:pass@proxy.example:443") {
+		t.Fatal("normalized effective proxy did not match setting")
+	}
+	if tr.UsesUpstreamProxy("https://other.example") || tr.UsesUpstreamProxy("invalid://proxy") {
+		t.Fatal("recorder matched an ineffective proxy setting")
 	}
 }
 

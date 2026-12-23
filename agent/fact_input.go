@@ -8,13 +8,45 @@ import (
 	"strings"
 )
 
-// Match strings.TrimSpace, including Unicode whitespace, in the published schema.
-const factWhitespace = "\t\n\v\f\r \u0085   -     　"
+// factASCIISpace lists the horizontal ASCII whitespace the summary pattern
+// tolerates. It stays horizontal and ASCII: some OpenAI-compatible gateways
+// rewrite tool schemas and answer a negated class that lists non-ASCII
+// whitespace with an empty completion, and serving stacks that compile tool
+// schemas into a structured-output grammar (llama.cpp's grammar parser, as
+// vLLM uses) reject a newline inside a character class, failing the whole
+// request — some gateways even wrap that compile error in HTTP 200 with an
+// in-stream error chunk, which a client then reads as an empty successful
+// completion. One gap is deliberate: with a newline barred from classes and
+// every escaped form rejected outside one, no in-subset pattern can turn
+// away a whitespace-ONLY summary ("\n", "\v\f", NBSP runs) while still
+// admitting a newline mid-summary, so such a summary passes the schema and
+// recordOneFact's strings.TrimSpace refuses it at runtime — the handler
+// stays the guard, and the schema keeps guiding models toward non-empty
+// summaries without failing every grammar-compiling request.
+const factASCIISpace = "\t "
 
+// factHSpace adds the Unicode horizontal whitespace Go trims, for the asset
+// ID pattern: a model quoting an ID with an ideographic space matches the
+// schema exactly when pid's TrimSpace accepts it at runtime. Grammar-compiled
+// stacks take lone codepoints inside a class fine but reject both a newline
+// in a class and a backslash escape outside one (the \+ of the old asset
+// pattern), hence the [+]? class form below.
+const factHSpace = "\t \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u202f\u205f\u3000"
+
+// factAssetIDSchema publishes the asset ID union as an anyOf-only schema
+// object, with each keyword inside the branch it applies to. A multi-type
+// `type` array beside minimum/pattern is valid JSON Schema, but
+// OpenAI-compatible gateways rewrite it into `any_of` plus those sibling
+// keywords, and Gemini function calling rejects any_of unless it is the only
+// field of its schema object (Vertex AI HTTP 400 on every worker turn that
+// sends record_fact). The handler's parseFactAssetIDs still normalizes
+// numeric strings.
 func factAssetIDSchema() map[string]any {
 	return map[string]any{
-		"type": []string{"integer", "string"}, "minimum": 1,
-		"pattern": "^[" + factWhitespace + "]*\\+?0*[1-9][0-9]*[" + factWhitespace + "]*$",
+		"anyOf": []any{
+			map[string]any{"type": "integer", "minimum": 1},
+			map[string]any{"type": "string", "pattern": "^[" + factHSpace + "]*[+]?0*[1-9][0-9]*[" + factHSpace + "]*$"},
+		},
 	}
 }
 
@@ -23,18 +55,27 @@ func factAssetIDSchema() map[string]any {
 // which the handler still accepts but the published schema no longer shows.
 func factItemSchema() map[string]any {
 	schema := obj(map[string]any{
-		"summary":          str("Required: a non-empty one-sentence summary of this conclusion."),
-		"intent_id":        idp("The intent that produced this fact. Omit it to link the fact to the intent this worker is running; a batch may name a different intent per item."),
-		"detail":           str("Details of this fact, including all related observations."),
-		"evidence":         str("One line of key evidence: the command and the most proving output lines. Put longer output in detail."),
-		"confidence":       str("observed (seen directly in output) | inferred (inferred from phenomena). Label negative conclusions honestly."),
-		"source":           map[string]any{"type": "string", "enum": factSources, "description": "where the content came from: target_response | tool_output | third_party_intel | operator_input | inference (default when omitted)"},
-		"asset_ids":        map[string]any{"type": "array", "items": factAssetIDSchema(), "description": "Asset IDs explicitly involved in this fact. Use asset_ids as the canonical field; tested_asset_ids is accepted as an alias. If both are provided, they must name the same set. Do not infer IDs from the intent."},
-		"tested_asset_ids": map[string]any{"type": "array", "items": factAssetIDSchema(), "description": "Compatibility alias for asset_ids, not an additional list. When both are provided their sets must match. Only include assets actually involved in this conclusion."},
+		"outcome":           str("Optional: verified, negative, blocked or incomplete. A checkpoint or blocker is not goal completion."),
+		"checkpoint":        str("Remaining steps and already-observed progress for incomplete work. Never include literal secrets (passwords, tokens, cookies, Authorization headers)."),
+		"revisit_condition": str("Concrete external prerequisite needed to revisit blocked work."),
+		"test_dimension":    str("Specific dimension actually tested."),
+		"observation_scope": factObservationScopeSchema(),
+		"grants":            capabilityGrantsSchema(),
+		"summary":           str("Required: a non-empty one-sentence summary of this conclusion."),
+		"intent_id":         idp("The intent that produced this fact. Omit it to link the fact to the intent this worker is running; a batch may name a different intent per item."),
+		"detail":            str("Details of this fact, including all related observations."),
+		"evidence":          str("One line of key evidence: the most proving output lines, copied verbatim from one tool output. Put the command and longer output in detail."),
+		"confidence":        str("observed (seen directly in output) | inferred (inferred from phenomena). Label negative conclusions honestly."),
+		"source":            map[string]any{"type": "string", "enum": factSources, "description": "where the content came from: target_response | tool_output | third_party_intel | operator_input | inference (default when omitted)"},
+		"asset_ids":         map[string]any{"type": "array", "items": factAssetIDSchema(), "description": "Asset IDs explicitly involved in this fact. Use asset_ids as the canonical field; tested_asset_ids is accepted as an alias. If both are provided, they must name the same set. Do not infer IDs from the intent."},
+		"tested_asset_ids":  map[string]any{"type": "array", "items": factAssetIDSchema(), "description": "Compatibility alias for asset_ids, not an additional list. When both are provided their sets must match. Only include assets actually involved in this conclusion."},
 	}, "summary")
 	summary := schema["properties"].(map[string]any)["summary"].(map[string]any)
 	summary["minLength"] = 1
-	summary["pattern"] = "[^" + factWhitespace + "]"
+	// Ollama and llama.cpp reject unanchored patterns, and "." stops at line
+	// ends there, so spell out "contains a non-whitespace character" with
+	// anchors and character classes only.
+	summary["pattern"] = "^[" + factASCIISpace + "]*[^" + factASCIISpace + "]([" + factASCIISpace + "]|[^" + factASCIISpace + "])*$"
 	schema["additionalProperties"] = false
 	return schema
 }
@@ -47,9 +88,6 @@ const recordFactFactsDescription = "The facts to record, usually exactly one. Ev
 // recordFactContractNote is appended to the record_fact description: the one
 // call shape the model is given.
 const recordFactContractNote = "\n★Call shape: exactly {\"facts\":[{...}]} with one item per distinct conclusion (usually one item). Each item carries its own summary, detail, evidence, confidence, source, asset_ids and, when it differs from the intent you are running, intent_id. Nothing else at the top level; a top-level fact field beside facts is refused and nothing is written."
-
-// RecordFactContractNote exposes the text to the server's one-time refresh.
-func RecordFactContractNote() string { return recordFactContractNote }
 
 // recordFactSchema is the published input contract: facts[] and nothing else.
 // Providers reject root-level anyOf, and the earlier contract (fact fields at
@@ -175,9 +213,13 @@ func exactFactFields(in json.RawMessage, topLevel bool) (map[string]json.RawMess
 	if fields == nil {
 		return nil, fmt.Errorf("record_fact input and each fact must be objects")
 	}
-	for name := range fields {
+	for name, raw := range fields {
 		switch name {
-		case "summary", "detail", "evidence", "confidence", "source", "intent_id", "asset_ids", "tested_asset_ids":
+		case "summary", "detail", "evidence", "confidence", "source", "intent_id", "asset_ids", "tested_asset_ids", "outcome", "checkpoint", "revisit_condition", "test_dimension", "grants":
+		case "observation_scope":
+			if err := exactObservationScopeFields(raw); err != nil {
+				return nil, err
+			}
 		case "facts":
 			if !topLevel {
 				return nil, fmt.Errorf("unknown field %q", name)

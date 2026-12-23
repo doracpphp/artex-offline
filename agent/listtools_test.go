@@ -133,7 +133,7 @@ func TestOfflinePromptBlock(t *testing.T) {
 func TestListToolsBoundAndKept(t *testing.T) {
 	ts := NewToolSet(nil, "")
 	for name, tools := range map[string][]actool.CoreTool{
-		"planner": ts.PlannerTools(), "worker": ts.WorkerTools(), "mainagent": ts.MainAgentTools(),
+		"planner": ts.PlannerTools(), "worker": ts.WorkerTools(),
 	} {
 		if !slices.ContainsFunc(tools, func(c actool.CoreTool) bool { return c.Name() == "list_tools" }) {
 			t.Errorf("%s must have list_tools", name)

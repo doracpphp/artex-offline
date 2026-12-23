@@ -58,13 +58,17 @@ import {
 } from "@/components/ui/sheet";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { useQueryState } from "@/hooks/use-query-state";
+import { t } from "@/i18n";
 import { api } from "@/lib/api";
 import { parseCompanyScopeText } from "@/lib/company-scope";
 import { httpHref } from "@/lib/http-href";
+import { httpStatusTone } from "@/lib/status";
 import type { Asset, Company, CompanyScopeRule } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { useActiveCompanyID } from "@/stores/company/company-store";
-import { t } from "@/i18n";
+
+import { assetsPageReducer, initialAssetsPageState } from "./_state/assets-page.reducer";
 
 const METHOD_COLOR: Record<string, string> = {
   GET: "bg-emerald-100 text-emerald-700",
@@ -90,14 +94,6 @@ function MethodBadge({ method }: { method: string }) {
   );
 }
 
-function statusTone(code: number) {
-  if (code >= 500) return "text-red-500";
-  if (code >= 400) return "text-amber-500";
-  if (code >= 300) return "text-blue-500";
-  if (code >= 200) return "text-emerald-500";
-  return "text-muted-foreground";
-}
-
 const PAGE_SIZES = [25, 50, 100, 200];
 
 const TABS: { key: string; label: string; icon: LucideIcon }[] = [
@@ -109,47 +105,60 @@ const TABS: { key: string; label: string; icon: LucideIcon }[] = [
   { key: "service", label: t("Services"), icon: LayoutTemplateIcon },
   { key: "endpoint", label: t("Endpoints"), icon: LinkIcon },
 ];
+const TAB_KEYS = TABS.map((item) => item.key);
 
 export default function AssetsPage() {
   // The sidebar's company switcher narrows the data tabs to that company.
   const companyId = useActiveCompanyID();
-  const [rows, setRows] = React.useState<Asset[]>([]);
-  const [total, setTotal] = React.useState(0);
-  const [companies, setCompanies] = React.useState<Company[]>([]);
-  const [counts, setCounts] = React.useState<Record<string, number>>({});
-  const [tab, setTab] = React.useState("company");
-  const [query, setQuery] = React.useState("");
-  const [loaded, setLoaded] = React.useState(false);
-  const [loading, setLoading] = React.useState(false);
-  const [page, setPage] = React.useState(0);
-  const [size, setSize] = React.useState(50);
-  const [dslError, setDslError] = React.useState("");
-  const [refreshKey, setRefreshKey] = React.useState(0);
+  const [urlTab, setUrlTab] = useQueryState("tab", "company", TAB_KEYS);
+  const [state, dispatch] = React.useReducer(assetsPageReducer, urlTab, (initialTab) => ({
+    ...initialAssetsPageState,
+    filters: { ...initialAssetsPageState.filters, tab: initialTab },
+  }));
+  React.useEffect(() => {
+    dispatch({ type: "tabChanged", tab: urlTab });
+  }, [urlTab]);
+  const tab = urlTab;
+  const { query } = state.filters;
+  const { page, size } = state.pagination;
+  const { items: rows, total, loading, loaded } = state.list;
+  const { rowsTab, dslError, refreshKey } = state.listInfo;
+  const { companies, counts } = state.meta;
   const assetsRequestRef = React.useRef(0);
-  const [rowsTab, setRowsTab] = React.useState("");
 
   // asset selection & delete
-  const [selected, setSelected] = React.useState<Set<number>>(new Set());
-  const [deleteIds, setDeleteIds] = React.useState<number[]>([]);
-  const [deleteOpen, setDeleteOpen] = React.useState(false);
-  const [deleting, setDeleting] = React.useState(false);
+  const selected = state.selection;
+  const { ids: deleteIds, open: deleteOpen, deleting } = state.assetDelete;
 
   // company delete
-  const [companyDeleteTarget, setCompanyDeleteTarget] = React.useState<Company | null>(null);
-  const [companyDeleteAssets, setCompanyDeleteAssets] = React.useState(false);
-  const [companyDeleting, setCompanyDeleting] = React.useState(false);
+  const {
+    target: companyDeleteTarget,
+    deleteAssets: companyDeleteAssets,
+    deleting: companyDeleting,
+  } = state.companyDelete;
+
+  // Stable callbacks with the setter signatures the children expect.
+  const setQuery = React.useCallback((q: string) => dispatch({ type: "queryChanged", query: q }), []);
+  const setPage = React.useCallback(
+    (p: React.SetStateAction<number>) => dispatch({ type: "pageChanged", page: p }),
+    [],
+  );
+  const setSize = React.useCallback(
+    (n: React.SetStateAction<number>) => dispatch({ type: "pageSizeChanged", size: n }),
+    [],
+  );
 
   // Companies + per-type counts (tab badges) — loaded on demand, no background polling.
   const loadMeta = React.useCallback(() => {
     api
       .companies()
-      .then(setCompanies)
+      .then((c) => dispatch({ type: "companiesLoaded", companies: c }))
       .catch(() => {
         /* Keep the last successful company snapshot on a transient failure. */
       });
     api
       .assetCounts()
-      .then(setCounts)
+      .then((c) => dispatch({ type: "countsLoaded", counts: c }))
       .catch(() => {
         /* Keep the last successful counters on a transient failure. */
       });
@@ -158,59 +167,26 @@ export default function AssetsPage() {
   // Manual refresh: reload counts/companies and re-fetch the current page.
   const refresh = React.useCallback(() => {
     loadMeta();
-    setRefreshKey((k) => k + 1);
-    setSelected(new Set());
+    dispatch({ type: "refreshRequested" });
   }, [loadMeta]);
 
-  const toggleSelect = (id: number) => {
-    setSelected((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  };
-
-  const toggleSelectAll = (ids: number[]) => {
-    setSelected((prev) => {
-      const allSelected = ids.every((id) => prev.has(id));
-      const next = new Set(prev);
-      if (allSelected) {
-        ids.forEach((id) => {
-          next.delete(id);
-        });
-      } else {
-        ids.forEach((id) => {
-          next.add(id);
-        });
-      }
-      return next;
-    });
-  };
-
-  const openDelete = (ids: number[]) => {
-    setDeleteIds(ids);
-    setDeleteOpen(true);
-  };
-
   const confirmDelete = async () => {
-    setDeleting(true);
+    dispatch({ type: "assetDeleteStarted" });
     try {
       const res = await api.deleteAssets(deleteIds);
       toast.success(t("Deleted {count} assets", { count: res.deleted }));
-      setSelected(new Set());
+      dispatch({ type: "selection/cleared" });
       refresh();
     } catch (e) {
       toast.error(t("Delete failed: {error}", { error: String((e as Error)?.message ?? e) }));
     } finally {
-      setDeleting(false);
-      setDeleteOpen(false);
+      dispatch({ type: "assetDeleteFinished" });
     }
   };
 
   const confirmDeleteCompany = async () => {
     if (!companyDeleteTarget) return;
-    setCompanyDeleting(true);
+    dispatch({ type: "companyDeleteStarted" });
     try {
       const res = await api.deleteCompany(companyDeleteTarget.id, companyDeleteAssets);
       const msg =
@@ -222,9 +198,7 @@ export default function AssetsPage() {
     } catch (e) {
       toast.error(t("Delete failed: {error}", { error: String((e as Error)?.message ?? e) }));
     } finally {
-      setCompanyDeleting(false);
-      setCompanyDeleteTarget(null);
-      setCompanyDeleteAssets(false);
+      dispatch({ type: "companyDeleteFinished" });
     }
   };
 
@@ -232,20 +206,10 @@ export default function AssetsPage() {
     loadMeta();
   }, [loadMeta]);
 
-  // Reset query + page + selection when switching tabs
-  // biome-ignore lint/correctness/useExhaustiveDependencies: tab changes intentionally reset tab-local controls.
-  React.useEffect(() => {
-    setQuery("");
-    setDslError("");
-    setSelected(new Set());
-    setRows([]);
-    setRowsTab("");
-    setTotal(0);
-    setLoaded(false);
-  }, [tab]);
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies: these controls intentionally reset server pagination.
-  React.useEffect(() => setPage(0), [tab, size, query, companyId]);
+  // Switching tabs resets query + page + selection, and tab, size and query changes reset the page,
+  // inside the reducer. The company switcher lives outside it, so its page reset stays here.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a company change intentionally resets server pagination.
+  React.useEffect(() => dispatch({ type: "pagination/pageChanged", page: 0 }), [companyId]);
 
   const dslMode = query.trim() !== "";
 
@@ -255,7 +219,7 @@ export default function AssetsPage() {
     if (tab === "company") return;
     const request = ++assetsRequestRef.current;
     const dsl = query.trim();
-    setLoading(true);
+    dispatch({ type: "list/loadStarted" });
     const offset = page * size;
     const run = async () => {
       try {
@@ -263,20 +227,13 @@ export default function AssetsPage() {
           ? await api.searchAssets(dsl, tab, size, offset, companyId)
           : await api.assets(tab, size, offset, companyId);
         if (assetsRequestRef.current !== request) return;
-        setRows(r.assets);
-        setRowsTab(tab);
-        setTotal(r.total);
-        setDslError("");
+        dispatch({ type: "listLoaded", tab, rows: r.assets, total: r.total });
       } catch (e) {
         if (assetsRequestRef.current !== request) return;
-        setDslError(String((e as Error)?.message ?? e));
-        setRows([]);
-        setRowsTab(tab);
-        setTotal(0);
+        dispatch({ type: "listLoadFailed", tab, error: String((e as Error)?.message ?? e) });
       } finally {
         if (assetsRequestRef.current === request) {
-          setLoading(false);
-          setLoaded(true);
+          dispatch({ type: "list/loadFinished" });
         }
       }
     };
@@ -291,7 +248,7 @@ export default function AssetsPage() {
     if (tab === "company") return;
     const lastPage = Math.max(0, Math.ceil(total / size) - 1);
     if (page > lastPage) setPage(lastPage);
-  }, [page, size, tab, total]);
+  }, [page, size, tab, total, setPage]);
 
   const companyById = React.useMemo(() => {
     const m = new Map<number, string>();
@@ -321,16 +278,22 @@ export default function AssetsPage() {
 
   return (
     <div className="flex h-[calc(100vh-6rem)] min-h-0 flex-col gap-4">
-      <div className="flex items-center justify-between gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-xl font-semibold tracking-tight">{t("Assets")}</h1>
         </div>
-        <div className="flex items-center gap-3">
-          <span className="text-sm text-muted-foreground tabular-nums">
+        <div className="flex flex-wrap items-center justify-end gap-3">
+          <span className="whitespace-nowrap text-sm text-muted-foreground tabular-nums">
             {t("{count} assets in total", { count: totalAssets })}
           </span>
           {selected.size > 0 && (
-            <Button variant="destructive" size="sm" onClick={() => openDelete(Array.from(selected) as number[])}>
+            <Button
+              variant="destructive"
+              size="sm"
+              onClick={() =>
+                dispatch({ type: "assetDeleteChanged", patch: { ids: Array.from(selected) as number[], open: true } })
+              }
+            >
               <Trash2Icon className="size-3.5" /> {t("Delete selected ({count})", { count: selected.size })}
             </Button>
           )}
@@ -341,14 +304,21 @@ export default function AssetsPage() {
         </div>
       </div>
 
-      <Tabs value={tab} onValueChange={setTab} className="flex min-h-0 flex-1 flex-col gap-4">
+      <Tabs
+        value={tab}
+        onValueChange={(v) => {
+          setUrlTab(v);
+          dispatch({ type: "tabChanged", tab: v });
+        }}
+        className="flex min-h-0 flex-1 flex-col gap-4"
+      >
         <div className="overflow-x-auto overflow-y-hidden">
           <TabsList variant="default">
             {TABS.map((t) => (
               <TabsTrigger key={t.key} value={t.key}>
                 <t.icon className="size-3.5" />
                 {t.label}
-                <span className="ml-1 tabular-nums text-muted-foreground">{tabCounts[t.key]}</span>
+                <span className="ms-1 tabular-nums text-muted-foreground">{tabCounts[t.key]}</span>
               </TabsTrigger>
             ))}
           </TabsList>
@@ -362,9 +332,9 @@ export default function AssetsPage() {
                 <TableHeader className="sticky top-0 z-10 bg-card">
                   <TableRow>
                     <TableHead>{t("Company")}</TableHead>
-                    <TableHead className="w-24 text-right">{t("Assets")}</TableHead>
+                    <TableHead className="w-24 text-end">{t("Assets")}</TableHead>
                     <TableHead>{t("Asset scope")}</TableHead>
-                    <TableHead className="w-36 text-right">{t("Actions")}</TableHead>
+                    <TableHead className="w-36 text-end">{t("Actions")}</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -376,7 +346,7 @@ export default function AssetsPage() {
                           <span className="font-medium">{c.name}</span>
                         </div>
                       </TableCell>
-                      <TableCell className="text-right tabular-nums text-sm">{c.asset_count}</TableCell>
+                      <TableCell className="text-end tabular-nums text-sm">{c.asset_count}</TableCell>
                       <TableCell>
                         {c.scope?.length ? (
                           <div className="flex flex-wrap gap-1">
@@ -390,7 +360,7 @@ export default function AssetsPage() {
                           <span className="text-xs text-muted-foreground">{t("No scope set")}</span>
                         )}
                       </TableCell>
-                      <TableCell className="text-right">
+                      <TableCell className="text-end">
                         <div className="flex items-center justify-end gap-1.5">
                           <EditScopeDialog company={c} onSaved={refresh} />
                           <AppendScopeDialog company={c} onSaved={refresh} />
@@ -399,8 +369,7 @@ export default function AssetsPage() {
                             size="icon"
                             className="size-7 text-muted-foreground hover:text-destructive"
                             onClick={() => {
-                              setCompanyDeleteTarget(c);
-                              setCompanyDeleteAssets(false);
+                              dispatch({ type: "companyDeleteRequested", company: c });
                             }}
                             aria-label={t("Delete company {name}", { name: c.name })}
                           >
@@ -438,24 +407,27 @@ export default function AssetsPage() {
             onPage={setPage}
             rows={currentRows}
             selected={selected}
-            onToggleAll={(ids) => toggleSelectAll(ids)}
+            onToggleAll={(ids) => dispatch({ type: "pageRowsToggled", ids })}
           >
             {slice(tabData("root_domain")).map((a) => (
               <TableRow key={a.id} className={selected.has(a.id) ? "bg-muted/40" : undefined}>
-                <TableCell className="w-8 pr-0">
-                  <Checkbox checked={selected.has(a.id)} onCheckedChange={() => toggleSelect(a.id)} />
+                <TableCell className="w-8 pe-0">
+                  <Checkbox
+                    checked={selected.has(a.id)}
+                    onCheckedChange={() => dispatch({ type: "selection/toggled", id: a.id })}
+                  />
                 </TableCell>
                 <TableCell className="font-mono text-xs font-medium">{a.domain}</TableCell>
                 <TableCell className="text-xs">{a.icp || "—"}</TableCell>
                 <TableCell className="text-xs">
                   {companyName(a.company_id) || <span className="text-muted-foreground">{t("Unassigned")}</span>}
                 </TableCell>
-                <TableCell className="w-8 pl-0">
+                <TableCell className="w-8 ps-0">
                   <Button
                     variant="ghost"
                     size="icon"
                     className="size-7 text-muted-foreground hover:text-destructive"
-                    onClick={() => openDelete([a.id])}
+                    onClick={() => dispatch({ type: "assetDeleteChanged", patch: { ids: [a.id], open: true } })}
                     aria-label={t("Delete asset {name}", { name: a.domain || a.id })}
                   >
                     <Trash2Icon className="size-3.5" />
@@ -479,12 +451,15 @@ export default function AssetsPage() {
             onPage={setPage}
             rows={currentRows}
             selected={selected}
-            onToggleAll={(ids) => toggleSelectAll(ids)}
+            onToggleAll={(ids) => dispatch({ type: "pageRowsToggled", ids })}
           >
             {slice(tabData("ip")).map((a) => (
               <TableRow key={a.id} className={selected.has(a.id) ? "bg-muted/40" : undefined}>
-                <TableCell className="w-8 pr-0">
-                  <Checkbox checked={selected.has(a.id)} onCheckedChange={() => toggleSelect(a.id)} />
+                <TableCell className="w-8 pe-0">
+                  <Checkbox
+                    checked={selected.has(a.id)}
+                    onCheckedChange={() => dispatch({ type: "selection/toggled", id: a.id })}
+                  />
                 </TableCell>
                 <TableCell className="font-mono text-xs font-medium">{a.ip}</TableCell>
                 <TableCell className="font-mono text-xs">{a.c_segment || "—"}</TableCell>
@@ -497,12 +472,12 @@ export default function AssetsPage() {
                     mono
                   />
                 </TableCell>
-                <TableCell className="w-8 pl-0">
+                <TableCell className="w-8 ps-0">
                   <Button
                     variant="ghost"
                     size="icon"
                     className="size-7 text-muted-foreground hover:text-destructive"
-                    onClick={() => openDelete([a.id])}
+                    onClick={() => dispatch({ type: "assetDeleteChanged", patch: { ids: [a.id], open: true } })}
                     aria-label={t("Delete asset {name}", { name: a.ip || a.id })}
                   >
                     <Trash2Icon className="size-3.5" />
@@ -526,12 +501,15 @@ export default function AssetsPage() {
             onPage={setPage}
             rows={currentRows}
             selected={selected}
-            onToggleAll={(ids) => toggleSelectAll(ids)}
+            onToggleAll={(ids) => dispatch({ type: "pageRowsToggled", ids })}
           >
             {slice(tabData("subdomain")).map((a) => (
               <TableRow key={a.id} className={selected.has(a.id) ? "bg-muted/40" : undefined}>
-                <TableCell className="w-8 pr-0">
-                  <Checkbox checked={selected.has(a.id)} onCheckedChange={() => toggleSelect(a.id)} />
+                <TableCell className="w-8 pe-0">
+                  <Checkbox
+                    checked={selected.has(a.id)}
+                    onCheckedChange={() => dispatch({ type: "selection/toggled", id: a.id })}
+                  />
                 </TableCell>
                 <TableCell className="font-mono text-xs font-medium">{a.domain}</TableCell>
                 <TableCell className="font-mono text-xs">{a.root_domain || "—"}</TableCell>
@@ -539,12 +517,12 @@ export default function AssetsPage() {
                 <TableCell className="max-w-xs truncate font-mono text-xs">
                   {(Array.isArray(a.record_value) ? a.record_value.join(", ") : a.record_value) || "—"}
                 </TableCell>
-                <TableCell className="w-8 pl-0">
+                <TableCell className="w-8 ps-0">
                   <Button
                     variant="ghost"
                     size="icon"
                     className="size-7 text-muted-foreground hover:text-destructive"
-                    onClick={() => openDelete([a.id])}
+                    onClick={() => dispatch({ type: "assetDeleteChanged", patch: { ids: [a.id], open: true } })}
                     aria-label={t("Delete asset {name}", { name: a.domain || a.id })}
                   >
                     <Trash2Icon className="size-3.5" />
@@ -568,23 +546,26 @@ export default function AssetsPage() {
             onPage={setPage}
             rows={currentRows}
             selected={selected}
-            onToggleAll={(ids) => toggleSelectAll(ids)}
+            onToggleAll={(ids) => dispatch({ type: "pageRowsToggled", ids })}
           >
             {slice(tabData("app")).map((a) => (
               <TableRow key={a.id} className={selected.has(a.id) ? "bg-muted/40" : undefined}>
-                <TableCell className="w-8 pr-0">
-                  <Checkbox checked={selected.has(a.id)} onCheckedChange={() => toggleSelect(a.id)} />
+                <TableCell className="w-8 pe-0">
+                  <Checkbox
+                    checked={selected.has(a.id)}
+                    onCheckedChange={() => dispatch({ type: "selection/toggled", id: a.id })}
+                  />
                 </TableCell>
                 <TableCell className="text-xs font-medium">{a.app_name || "—"}</TableCell>
                 <TableCell className="font-mono text-xs">{a.bundle_id || "—"}</TableCell>
                 <TableCell className="text-xs">{a.category || "—"}</TableCell>
                 <TableCell className="text-xs">{a.app_icp || "—"}</TableCell>
-                <TableCell className="w-8 pl-0">
+                <TableCell className="w-8 ps-0">
                   <Button
                     variant="ghost"
                     size="icon"
                     className="size-7 text-muted-foreground hover:text-destructive"
-                    onClick={() => openDelete([a.id])}
+                    onClick={() => dispatch({ type: "assetDeleteChanged", patch: { ids: [a.id], open: true } })}
                     aria-label={t("Delete asset {name}", { name: a.app_name || a.id })}
                   >
                     <Trash2Icon className="size-3.5" />
@@ -608,7 +589,7 @@ export default function AssetsPage() {
             onPage={setPage}
             rows={currentRows}
             selected={selected}
-            onToggleAll={(ids) => toggleSelectAll(ids)}
+            onToggleAll={(ids) => dispatch({ type: "pageRowsToggled", ids })}
           >
             {slice(tabData("service")).map((a) => {
               const isHttp = a.service_type === "http";
@@ -631,8 +612,11 @@ export default function AssetsPage() {
               }
               return (
                 <TableRow key={a.id} className={selected.has(a.id) ? "bg-muted/40" : undefined}>
-                  <TableCell className="w-8 pr-0">
-                    <Checkbox checked={selected.has(a.id)} onCheckedChange={() => toggleSelect(a.id)} />
+                  <TableCell className="w-8 pe-0">
+                    <Checkbox
+                      checked={selected.has(a.id)}
+                      onCheckedChange={() => dispatch({ type: "selection/toggled", id: a.id })}
+                    />
                   </TableCell>
                   <TableCell className="text-xs">
                     <Badge variant={isHttp ? "default" : "secondary"} className="font-mono text-[10px]">
@@ -646,7 +630,9 @@ export default function AssetsPage() {
                   <TableCell className="font-mono text-xs tabular-nums">{a.port || "—"}</TableCell>
                   <TableCell>
                     {a.status_code != null ? (
-                      <span className={cn("font-mono text-xs font-semibold tabular-nums", statusTone(a.status_code))}>
+                      <span
+                        className={cn("font-mono text-xs font-semibold tabular-nums", httpStatusTone(a.status_code))}
+                      >
                         {a.status_code}
                       </span>
                     ) : (
@@ -675,12 +661,12 @@ export default function AssetsPage() {
                       })
                     )}
                   </TableCell>
-                  <TableCell className="w-8 pl-0">
+                  <TableCell className="w-8 ps-0">
                     <Button
                       variant="ghost"
                       size="icon"
                       className="size-7 text-muted-foreground hover:text-destructive"
-                      onClick={() => openDelete([a.id])}
+                      onClick={() => dispatch({ type: "assetDeleteChanged", patch: { ids: [a.id], open: true } })}
                       aria-label={t("Delete asset {name}", { name: a.url || a.id })}
                     >
                       <Trash2Icon className="size-3.5" />
@@ -705,12 +691,15 @@ export default function AssetsPage() {
             onPage={setPage}
             rows={currentRows}
             selected={selected}
-            onToggleAll={(ids) => toggleSelectAll(ids)}
+            onToggleAll={(ids) => dispatch({ type: "pageRowsToggled", ids })}
           >
             {slice(tabData("endpoint")).map((a) => (
               <TableRow key={a.id} className={selected.has(a.id) ? "bg-muted/40" : undefined}>
-                <TableCell className="w-8 pr-0">
-                  <Checkbox checked={selected.has(a.id)} onCheckedChange={() => toggleSelect(a.id)} />
+                <TableCell className="w-8 pe-0">
+                  <Checkbox
+                    checked={selected.has(a.id)}
+                    onCheckedChange={() => dispatch({ type: "selection/toggled", id: a.id })}
+                  />
                 </TableCell>
                 <TableCell className="w-16">
                   <MethodBadge method={a.method || ""} />
@@ -727,12 +716,12 @@ export default function AssetsPage() {
                     mono
                   />
                 </TableCell>
-                <TableCell className="w-8 pl-0">
+                <TableCell className="w-8 ps-0">
                   <Button
                     variant="ghost"
                     size="icon"
                     className="size-7 text-muted-foreground hover:text-destructive"
-                    onClick={() => openDelete([a.id])}
+                    onClick={() => dispatch({ type: "assetDeleteChanged", patch: { ids: [a.id], open: true } })}
                     aria-label={t("Delete asset {name}", { name: a.url || a.id })}
                   >
                     <Trash2Icon className="size-3.5" />
@@ -744,7 +733,7 @@ export default function AssetsPage() {
         </TabsContent>
       </Tabs>
 
-      <AlertDialog open={deleteOpen} onOpenChange={setDeleteOpen}>
+      <AlertDialog open={deleteOpen} onOpenChange={(open) => dispatch({ type: "assetDeleteChanged", patch: { open } })}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>{t("Confirm delete")}</AlertDialogTitle>
@@ -774,8 +763,7 @@ export default function AssetsPage() {
         open={!!companyDeleteTarget}
         onOpenChange={(o) => {
           if (!o) {
-            setCompanyDeleteTarget(null);
-            setCompanyDeleteAssets(false);
+            dispatch({ type: "companyDeleteDismissed" });
           }
         }}
       >
@@ -798,7 +786,7 @@ export default function AssetsPage() {
                   <Checkbox
                     id="delete-assets-opt"
                     checked={companyDeleteAssets}
-                    onCheckedChange={(v) => setCompanyDeleteAssets(!!v)}
+                    onCheckedChange={(v) => dispatch({ type: "companyDeleteAssetsChanged", deleteAssets: !!v })}
                   />
                   <span className="text-sm leading-snug">
                     {t("Also delete all assets under this company")}
@@ -871,7 +859,7 @@ function AssetCard({
             <TableRow>
               {cols.map((c, i) =>
                 c === "" && i === 0 && onToggleAll ? (
-                  <TableHead key={i} className="w-8 pr-0">
+                  <TableHead key={i} className="w-8 pe-0">
                     <Checkbox
                       checked={allSelected ? true : someSelected ? "indeterminate" : false}
                       onCheckedChange={() => onToggleAll(pageIds)}
@@ -923,6 +911,7 @@ function AssetCard({
                 className="size-7"
                 disabled={page <= 0}
                 onClick={() => onPage((p) => Math.max(0, p - 1))}
+                aria-label={t("Previous page")}
               >
                 <ChevronLeftIcon />
               </Button>
@@ -935,6 +924,7 @@ function AssetCard({
                 className="size-7"
                 disabled={page + 1 >= pageCount}
                 onClick={() => onPage((p) => Math.min(pageCount - 1, p + 1))}
+                aria-label={t("Next page")}
               >
                 <ChevronRightIcon />
               </Button>
@@ -998,12 +988,6 @@ function CompanyDialog({ onSaved }: { onSaved: () => void }) {
   const [busy, setBusy] = React.useState(false);
   const parsedScope = React.useMemo(() => parseCompanyScopeText(scopeText), [scopeText]);
 
-  React.useEffect(() => {
-    if (!open) return;
-    setName("");
-    setScopeText("");
-  }, [open]);
-
   const submit = async () => {
     if (!name.trim()) {
       toast.error(t("Please enter a company name"));
@@ -1022,6 +1006,8 @@ function CompanyDialog({ onSaved }: { onSaved: () => void }) {
         toast.warning(t("Company created, {added} scopes added; {invalid} invalid lines", { added, invalid }));
       else toast.success(t("Company created, {added} scopes added", { added }));
       setOpen(false);
+      setName("");
+      setScopeText("");
       onSaved();
     } catch (e) {
       const msg = String((e as Error)?.message ?? e);
@@ -1063,7 +1049,15 @@ function CompanyDialog({ onSaved }: { onSaved: () => void }) {
           </FieldGroup>
         </div>
         <SheetFooter className="flex-row justify-end gap-2 border-t p-4">
-          <Button variant="outline" onClick={() => setOpen(false)} disabled={busy}>
+          <Button
+            variant="outline"
+            onClick={() => {
+              setName("");
+              setScopeText("");
+              setOpen(false);
+            }}
+            disabled={busy}
+          >
             {t("Cancel")}
           </Button>
           <Button onClick={submit} disabled={busy || !name.trim() || parsedScope.errors.length > 0}>

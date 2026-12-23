@@ -2,9 +2,14 @@
 
 import * as React from "react";
 
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowDownIcon, ArrowUpIcon, PlusIcon } from "lucide-react";
 import { toast } from "sonner";
 
+import {
+  findingTrafficPanelReducer,
+  initialFindingTrafficPanelState,
+} from "@/components/_state/finding-traffic-panel.reducer";
 import { TrafficEvidenceViewer } from "@/components/traffic-evidence-viewer";
 import { TrafficPickerDialog } from "@/components/traffic-picker-dialog";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -24,9 +29,11 @@ import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
-import { api } from "@/lib/api";
-import type { FindingTraffic, FindingTrafficBinding, TrafficEvidenceRole } from "@/lib/types";
 import { intlLocale, t } from "@/i18n";
+import { api } from "@/lib/api";
+import { refreshQueries, writeQueryData } from "@/lib/query/client";
+import { queryKeys } from "@/lib/query/keys";
+import type { FindingTraffic, TrafficEvidenceRole } from "@/lib/types";
 
 const ROLES: Record<TrafficEvidenceRole, string> = {
   baseline: t("Baseline"),
@@ -46,53 +53,36 @@ export function FindingTrafficPanel({
   readOnly?: boolean;
   onChanged: () => void;
 }) {
-  const [data, setData] = React.useState<FindingTraffic | null>(null);
-  const [error, setError] = React.useState("");
-  const [adding, setAdding] = React.useState(false);
-  const [preview, setPreview] = React.useState<string | null>(null);
-  const [editing, setEditing] = React.useState<FindingTrafficBinding | null>(null);
-  const [role, setRole] = React.useState<TrafficEvidenceRole>("supporting");
-  const [note, setNote] = React.useState("");
-  const [busy, setBusy] = React.useState(false);
-  const [reload, setReload] = React.useState(0);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: retry token intentionally refreshes this request.
-  React.useEffect(() => {
-    let active = true;
-    setData(null);
-    setError("");
-    api
-      .findingTraffic(findingId, contextTask)
-      .then((value) => {
-        if (active) setData(value);
-      })
-      .catch((e: Error) => {
-        if (active) setError(e.message);
-      });
-    return () => {
-      active = false;
-    };
-  }, [findingId, contextTask, reload]);
+  const [state, dispatch] = React.useReducer(findingTrafficPanelReducer, initialFindingTrafficPanelState);
+  const { binding: editing, role, note, version: editVersion } = state.editor;
+  const { adding, preview } = state;
+  const queryClient = useQueryClient();
+  const trafficKey = queryKeys.findingTraffic(findingId, contextTask);
+  const trafficQuery = useQuery({ queryKey: trafficKey, queryFn: () => api.findingTraffic(findingId, contextTask) });
+  const data = trafficQuery.data ?? null;
+  const error = trafficQuery.isError ? trafficQuery.error.message : "";
+  const reload = () => void refreshQueries(queryClient, { queryKey: trafficKey });
 
-  async function mutate(action: () => Promise<FindingTraffic>) {
-    setBusy(true);
-    try {
-      setData(await action());
-      setEditing(null);
+  const change = useMutation({
+    mutationFn: (action: () => Promise<FindingTraffic>) => action(),
+    onSuccess: (next) => {
+      void writeQueryData(queryClient, trafficKey, next);
+      dispatch({ type: "editorChanged", patch: { binding: null } });
       onChanged();
       toast.success(t("Traffic evidence updated"));
-    } catch (e) {
-      toast.error((e as Error).message);
-      setReload((n) => n + 1);
-    } finally {
-      setBusy(false);
-    }
-  }
+    },
+    onError: (e) => {
+      toast.error(e.message);
+      reload();
+    },
+  });
+  const busy = change.isPending;
 
   function move(index: number, delta: number) {
     if (!data) return;
     const ids = data.bindings.map((b) => b.id);
     [ids[index], ids[index + delta]] = [ids[index + delta], ids[index]];
-    void mutate(() => api.orderFindingTraffic(findingId, ids, data.version, contextTask));
+    change.mutate(() => api.orderFindingTraffic(findingId, ids, data.version, contextTask));
   }
 
   return (
@@ -100,9 +90,16 @@ export function FindingTrafficPanel({
       <Card>
         <CardHeader>
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <CardTitle>{t("Linked traffic")} {data ? `(${data.bindings.length})` : ""}</CardTitle>
+            <CardTitle>
+              {t("Linked traffic")} {data ? `(${data.bindings.length})` : ""}
+            </CardTitle>
             {!readOnly ? (
-              <Button variant="outline" size="sm" disabled={!data || busy} onClick={() => setAdding(true)}>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={!data || busy}
+                onClick={() => dispatch({ type: "addingChanged", open: true })}
+              >
                 <PlusIcon data-icon="inline-start" />
                 {t("Link traffic")}
               </Button>
@@ -110,26 +107,32 @@ export function FindingTrafficPanel({
               <Badge variant="outline">{t("Inherited evidence · read-only")}</Badge>
             )}
           </div>
-          <CardDescription>{t("Requests and responses organized in reproduction order. Bound evidence is kept even after raw traffic is purged.")}</CardDescription>
+          <CardDescription>
+            {t(
+              "Requests and responses organized in reproduction order. Bound evidence is kept even after raw traffic is purged.",
+            )}
+          </CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-3">
           {error ? (
             <Alert variant="destructive">
               <AlertDescription>
                 {error}
-                <Button variant="link" onClick={() => setReload((n) => n + 1)}>
+                <Button variant="link" onClick={reload}>
                   {t("Retry")}
                 </Button>
               </AlertDescription>
             </Alert>
           ) : null}
-          {!data ? (
+          {error && !data?.bindings.length ? null : !data ? (
             <Skeleton className="h-28 w-full" />
           ) : data.bindings.length === 0 ? (
             <Empty>
               <EmptyHeader>
                 <EmptyTitle>{t("No linked traffic")}</EmptyTitle>
-                <EmptyDescription>{t("Link baseline, vulnerability proof, and supplementary verification requests.")}</EmptyDescription>
+                <EmptyDescription>
+                  {t("Link baseline, vulnerability proof, and supplementary verification requests.")}
+                </EmptyDescription>
               </EmptyHeader>
             </Empty>
           ) : (
@@ -146,8 +149,8 @@ export function FindingTrafficPanel({
                 </div>
                 <Button
                   variant="link"
-                  className="h-auto justify-start p-0 text-left whitespace-normal"
-                  onClick={() => setPreview(b.id)}
+                  className="h-auto justify-start p-0 text-start whitespace-normal"
+                  onClick={() => dispatch({ type: "previewChanged", id: b.id })}
                 >
                   <span className="break-all font-mono text-xs">{b.snapshot.url}</span>
                 </Button>
@@ -157,7 +160,7 @@ export function FindingTrafficPanel({
                     {new Date(b.snapshot.captured_at * 1000).toLocaleString(intlLocale)}
                   </span>
                   <div className="flex flex-wrap gap-1">
-                    <Button variant="outline" size="sm" onClick={() => setPreview(b.id)}>
+                    <Button variant="outline" size="sm" onClick={() => dispatch({ type: "previewChanged", id: b.id })}>
                       {t("View message")}
                     </Button>
                     {!readOnly ? (
@@ -166,11 +169,7 @@ export function FindingTrafficPanel({
                           variant="ghost"
                           size="sm"
                           disabled={busy}
-                          onClick={() => {
-                            setEditing(b);
-                            setRole(b.role);
-                            setNote(b.note);
-                          }}
+                          onClick={() => dispatch({ type: "editStarted", binding: b, version: data.version })}
                         >
                           {t("Edit note")}
                         </Button>
@@ -197,7 +196,7 @@ export function FindingTrafficPanel({
                           size="sm"
                           disabled={busy}
                           onClick={() =>
-                            void mutate(() => api.removeFindingTraffic(findingId, b.id, data.version, contextTask))
+                            change.mutate(() => api.removeFindingTraffic(findingId, b.id, data.version, contextTask))
                           }
                         >
                           {t("Unlink")}
@@ -216,9 +215,9 @@ export function FindingTrafficPanel({
           findingId={findingId}
           contextTask={contextTask}
           bound={data.bindings}
-          onClose={() => setAdding(false)}
+          onClose={() => dispatch({ type: "addingChanged", open: false })}
           onBound={() => {
-            setReload((n) => n + 1);
+            reload();
             onChanged();
           }}
         />
@@ -227,23 +226,28 @@ export function FindingTrafficPanel({
         findingId={findingId}
         bindingId={preview}
         contextTask={contextTask}
-        onClose={() => setPreview(null)}
+        onClose={() => dispatch({ type: "previewChanged", id: null })}
       />
       <Dialog
         open={editing !== null}
         onOpenChange={(open) => {
-          if (!open && !busy) setEditing(null);
+          if (!open && !busy) dispatch({ type: "editorChanged", patch: { binding: null } });
         }}
       >
         <DialogContent>
           <DialogHeader>
             <DialogTitle>{t("Edit traffic evidence")}</DialogTitle>
-            <DialogDescription>{t("Explain how this set of requests/responses supports the vulnerability conclusion.")}</DialogDescription>
+            <DialogDescription>
+              {t("Explain how this set of requests/responses supports the vulnerability conclusion.")}
+            </DialogDescription>
           </DialogHeader>
           <FieldGroup>
             <Field>
               <FieldLabel htmlFor="evidence-role">{t("Role")}</FieldLabel>
-              <Select value={role} onValueChange={(v) => setRole(v as TrafficEvidenceRole)}>
+              <Select
+                value={role}
+                onValueChange={(v) => dispatch({ type: "editorChanged", patch: { role: v as TrafficEvidenceRole } })}
+              >
                 <SelectTrigger id="evidence-role">
                   <SelectValue />
                 </SelectTrigger>
@@ -260,19 +264,27 @@ export function FindingTrafficPanel({
             </Field>
             <Field>
               <FieldLabel htmlFor="evidence-note">{t("Evidence note")}</FieldLabel>
-              <Textarea id="evidence-note" value={note} onChange={(e) => setNote(e.target.value)} />
+              <Textarea
+                id="evidence-note"
+                value={note}
+                onChange={(e) => dispatch({ type: "editorChanged", patch: { note: e.target.value } })}
+              />
             </Field>
           </FieldGroup>
           <DialogFooter>
-            <Button variant="outline" disabled={busy} onClick={() => setEditing(null)}>
+            <Button
+              variant="outline"
+              disabled={busy}
+              onClick={() => dispatch({ type: "editorChanged", patch: { binding: null } })}
+            >
               {t("Cancel")}
             </Button>
             <Button
               disabled={busy || !editing || !data}
               onClick={() => {
                 if (editing && data)
-                  void mutate(() =>
-                    api.editFindingTraffic(findingId, editing.id, data.version, { role, note }, contextTask),
+                  change.mutate(() =>
+                    api.editFindingTraffic(findingId, editing.id, editVersion, { role, note }, contextTask),
                   );
               }}
             >

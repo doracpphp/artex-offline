@@ -10,19 +10,19 @@ import (
 	"testing"
 
 	actool "github.com/Autumn-27/norma/tool"
-	"github.com/doracpphp/artex-offline/knowledge"
+	"github.com/doracpphp/artex-offline/offlinekb"
 )
 
 // fakeKnowledge is a KnowledgeStore double for the tool tests.
 type fakeKnowledge struct {
-	exploits  []knowledge.ExploitHit
-	technique []knowledge.TechniqueHit
-	cve       knowledge.CVEInfo
+	exploits  []offlinekb.ExploitHit
+	technique []offlinekb.TechniqueHit
+	cve       offlinekb.CVEInfo
 	cveOK     bool
-	technfo   knowledge.TechniqueInfo
+	technfo   offlinekb.TechniqueInfo
 	technfoOK bool
-	software  []knowledge.SoftwareHit
-	chunk     knowledge.KnowledgeChunk
+	software  []offlinekb.SoftwareHit
+	chunk     offlinekb.KnowledgeChunk
 	chunkOK   bool
 	filePath  string
 	fileSrc   string
@@ -30,25 +30,25 @@ type fakeKnowledge struct {
 	lastQuery string
 }
 
-func (f *fakeKnowledge) SearchExploits(_ context.Context, q, typ, plat string, _ int) ([]knowledge.ExploitHit, error) {
+func (f *fakeKnowledge) SearchExploits(_ context.Context, q, typ, plat string, _ int) ([]offlinekb.ExploitHit, error) {
 	f.lastQuery = q + "|" + typ + "|" + plat
 	return f.exploits, nil
 }
-func (f *fakeKnowledge) SearchTechnique(_ context.Context, q string, _ int) ([]knowledge.TechniqueHit, error) {
+func (f *fakeKnowledge) SearchTechnique(_ context.Context, q string, _ int) ([]offlinekb.TechniqueHit, error) {
 	f.lastQuery = q
 	return f.technique, nil
 }
-func (f *fakeKnowledge) LookupCVE(_ context.Context, cve string) (knowledge.CVEInfo, bool, error) {
+func (f *fakeKnowledge) LookupCVE(_ context.Context, cve string) (offlinekb.CVEInfo, bool, error) {
 	return f.cve, f.cveOK, nil
 }
-func (f *fakeKnowledge) LookupTechnique(_ context.Context, id string) (knowledge.TechniqueInfo, bool, error) {
+func (f *fakeKnowledge) LookupTechnique(_ context.Context, id string) (offlinekb.TechniqueInfo, bool, error) {
 	f.lastQuery = id
 	return f.technfo, f.technfoOK, nil
 }
-func (f *fakeKnowledge) LookupSoftware(_ context.Context, p, v, ver string, _ int) ([]knowledge.SoftwareHit, error) {
+func (f *fakeKnowledge) LookupSoftware(_ context.Context, p, v, ver string, _ int) ([]offlinekb.SoftwareHit, error) {
 	return f.software, nil
 }
-func (f *fakeKnowledge) ReadKnowledge(_ context.Context, ref string, chunk int) (knowledge.KnowledgeChunk, bool, error) {
+func (f *fakeKnowledge) ReadKnowledge(_ context.Context, ref string, chunk int) (offlinekb.KnowledgeChunk, bool, error) {
 	return f.chunk, f.chunkOK, nil
 }
 func (f *fakeKnowledge) ReadDocumentFile(_ context.Context, ref string, maxBytes int64) ([]byte, string, string, bool, error) {
@@ -73,10 +73,10 @@ func callTool(t *testing.T, tool actool.CoreTool, input string) actool.Result {
 
 func TestKnowledgeQueryTools(t *testing.T) {
 	fk := &fakeKnowledge{
-		exploits: []knowledge.ExploitHit{{EDBID: "42", Title: "Apache RCE", Source: "artex-core:exploitdb/42.c"}},
-		cve:      knowledge.CVEInfo{ID: "CVE-2021-41773", Description: "path traversal"},
+		exploits: []offlinekb.ExploitHit{{EDBID: "42", Title: "Apache RCE", Source: "artex-core:exploitdb/42.c"}},
+		cve:      offlinekb.CVEInfo{ID: "CVE-2021-41773", Description: "path traversal"},
 		cveOK:    true,
-		software: []knowledge.SoftwareHit{{CVE: "CVE-2021-41773", MatchedCPE: "cpe:2.3:a:apache:http_server:2.4.49"}},
+		software: []offlinekb.SoftwareHit{{CVE: "CVE-2021-41773", MatchedCPE: "cpe:2.3:a:apache:http_server:2.4.49"}},
 	}
 	ts := NewToolSet(nil, "")
 	ts.SetKnowledge(fk)

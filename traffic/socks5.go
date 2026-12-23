@@ -390,7 +390,7 @@ func (s *socks5Server) handleConn(client net.Conn) {
 
 	// 3. Apply the egress governor and target gate before dialing.
 	targetAddr := net.JoinHostPort(host, strconv.Itoa(port))
-	upstream, rep := s.dialTarget(host, port, targetAddr)
+	upstream, rep := s.dialTarget(targetAddr)
 	if rep != socks5RepSuccess {
 		_ = writeSOCKS5Reply(client, rep, nil)
 		return
@@ -410,28 +410,34 @@ func (s *socks5Server) handleConn(client net.Conn) {
 	}
 
 	// 4. Bidirectional half-close-aware relay with idle timeout and bounded capture.
+	rec := relayCaptured(client, upstream, s.cfg.MaxBytesPerDir, s.cfg.IdleTimeout)
+	rec.Host = host
+	rec.Port = port
+	rec.Paced = paced
+	s.recordCapture(rec)
+}
+
+func relayCaptured(client, upstream net.Conn, maxBytes int64, idle time.Duration) RawTCPCapture {
 	startedAt := time.Now().UTC()
-	c2sCap := &limitedCapture{max: s.cfg.MaxBytesPerDir}
-	s2cCap := &limitedCapture{max: s.cfg.MaxBytesPerDir}
+	c2sCap := &limitedCapture{max: maxBytes}
+	s2cCap := &limitedCapture{max: maxBytes}
 
 	var relayWG sync.WaitGroup
 	relayWG.Add(2)
 	go func() {
 		defer relayWG.Done()
-		relayHalf(upstream, client, c2sCap, s.cfg.IdleTimeout)
+		relayHalf(upstream, client, c2sCap, idle)
 		closeWrite(upstream)
 	}()
 	go func() {
 		defer relayWG.Done()
-		relayHalf(client, upstream, s2cCap, s.cfg.IdleTimeout)
+		relayHalf(client, upstream, s2cCap, idle)
 		closeWrite(client)
 	}()
 	relayWG.Wait()
 	endedAt := time.Now().UTC()
 
-	rec := RawTCPCapture{
-		Host:      host,
-		Port:      port,
+	return RawTCPCapture{
 		StartedAt: startedAt,
 		EndedAt:   endedAt,
 		C2SBytes:  c2sCap.total,
@@ -439,9 +445,7 @@ func (s *socks5Server) handleConn(client net.Conn) {
 		C2SData:   c2sCap.buf,
 		S2CData:   s2cCap.buf,
 		Truncated: c2sCap.truncated || s2cCap.truncated,
-		Paced:     paced,
 	}
-	s.recordCapture(rec)
 }
 
 func (s *socks5Server) recordCapture(rec RawTCPCapture) {
@@ -478,16 +482,23 @@ func (s *socks5Server) negotiateAuth(conn net.Conn) (paced bool, ok bool) {
 		}
 	}
 
+	// Credentials are never verified (the username only carries the pace marker),
+	// so username/password grants no more trust than no-auth: both are accepted
+	// from loopback clients only. A non-loopback client is refused whichever
+	// method it offers, so a non-loopback bind is not an open proxy.
+	if !isLoopbackRemote(conn.RemoteAddr()) {
+		_, _ = conn.Write([]byte{socks5Version, socks5AuthNoAccept})
+		return false, false
+	}
 	// Prefer username/password when offered so clients carrying the pace marker
 	// (egress.PaceUser) can pass it through without requiring real credentials.
-	// Accept no-auth for loopback clients.
 	if hasUserPass {
 		if _, err := conn.Write([]byte{socks5Version, socks5AuthUserPass}); err != nil {
 			return false, false
 		}
 		return readSOCKS5UserPass(conn)
 	}
-	if hasNone && isLoopbackRemote(conn.RemoteAddr()) {
+	if hasNone {
 		if _, err := conn.Write([]byte{socks5Version, socks5AuthNone}); err != nil {
 			return false, false
 		}
@@ -498,8 +509,9 @@ func (s *socks5Server) negotiateAuth(conn net.Conn) (paced bool, ok bool) {
 }
 
 // readSOCKS5UserPass parses an RFC 1929 username/password subnegotiation.
-// Credentials are never required (any username/password succeeds); a username
-// equal to egress.PaceUser marks the connection as paced.
+// Credentials are never verified (any username/password succeeds, which is why
+// negotiateAuth only offers this method to loopback clients); a username equal
+// to egress.PaceUser marks the connection as paced.
 func readSOCKS5UserPass(conn net.Conn) (paced bool, ok bool) {
 	var head [2]byte
 	if _, err := io.ReadFull(conn, head[:]); err != nil {
@@ -636,7 +648,7 @@ func writeSOCKS5Reply(conn net.Conn, rep byte, bindAddr net.Addr) error {
 	return err
 }
 
-func (s *socks5Server) dialTarget(host string, port int, targetAddr string) (net.Conn, byte) {
+func (s *socks5Server) dialTarget(targetAddr string) (net.Conn, byte) {
 	baseCtx := context.Background()
 	if s.cfg.BaseContext != nil {
 		if ctx := s.cfg.BaseContext(); ctx != nil {

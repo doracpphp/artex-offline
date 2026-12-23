@@ -8,7 +8,10 @@
 // the acceptable failure mode for a manual capture session.
 
 const FLUSH_AT = 10; // entries per batch
-const MAX_BODY = 256 * 1024; // matches the server-side ingest cap
+// JavaScript string length, in UTF-16 code units, not bytes. The server
+// ingest cap is 256 KiB of bytes and remains the backstop.
+const MAX_BODY = 256 * 1024;
+const MAX_TRACKED = 500; // unfinished requests kept in memory
 const SKIP_MIME = ["image/", "font/", "audio/", "video/", "application/octet-stream"];
 
 let session = {
@@ -90,7 +93,7 @@ function truncate(s) {
   return s.slice(0, MAX_BODY) + "\n... [truncated by extension]";
 }
 
-async function queueExchange(info, response) {
+async function queueExchange(info, response, includeBody = true) {
   const respHeaders = {};
   // CDP hands back response.headers as a plain object (dict), not an array of
   // {name,value} records; iterating it with for...of throws "object is not
@@ -103,11 +106,14 @@ async function queueExchange(info, response) {
   } else {
     for (const [k, v] of Object.entries(rawHeaders)) respHeaders[String(k).toLowerCase()] = v;
   }
+  // On navigations CDP joins repeated headers with "\n", and ingest rejects a
+  // value with a line break. Join them with a comma, as CDP does for fetch.
+  for (const [k, v] of Object.entries(respHeaders)) respHeaders[k] = String(v ?? "").replaceAll("\n", ", ");
   const mime = respHeaders["content-type"] || "";
 
   let reqBody = info.postData || "";
   let respBody = "";
-  if (!skipBody(mime)) {
+  if (includeBody && !skipBody(mime)) {
     try {
       const body = await chrome.debugger.sendCommand(
         { tabId: session.tabId },
@@ -115,7 +121,6 @@ async function queueExchange(info, response) {
         { requestId: info.requestId }
       );
       if (body && !body.base64Encoded) {
-        reqBody = truncate(reqBody);
         respBody = truncate(body.body || "");
       }
     } catch (_) {
@@ -167,16 +172,34 @@ async function flush() {
 chrome.debugger.onEvent.addListener((source, method, params) => {
   if (!session.capturing || !source.tabId || source.tabId !== session.tabId) return;
   if (method === "Network.requestWillBeSent") {
+    if (params.redirectResponse) {
+      const prior = session.requests.get(params.requestId);
+      if (prior) {
+        // CDP keeps the same requestId across a redirect and reports the hop
+        // through redirectResponse; there is no retrievable redirect body.
+        queueExchange(prior, params.redirectResponse, false).catch((e) => {
+          session.lastError = e.message;
+          saveState();
+        });
+      }
+    }
+    const postData = truncate(params.request.postData || "");
+    if (!session.requests.has(params.requestId) && session.requests.size >= MAX_TRACKED) {
+      const oldest = session.requests.keys().next().value;
+      session.requests.delete(oldest);
+    }
     session.requests.set(params.requestId, {
       requestId: params.requestId,
       method: params.request.method,
       url: params.request.url,
       headers: params.request.headers,
-      postData: params.request.postData || "",
+      postData,
     });
   } else if (method === "Network.responseReceived") {
     const info = session.requests.get(params.requestId);
     if (info) info.response = params.response;
+  } else if (method === "Network.loadingFailed") {
+    session.requests.delete(params.requestId);
   } else if (method === "Network.loadingFinished") {
     const info = session.requests.get(params.requestId);
     session.requests.delete(params.requestId);

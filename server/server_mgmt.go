@@ -9,7 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
+	"io/fs"
+	"log/slog"
 	"mime"
 	"net"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,6 +38,7 @@ import (
 	"github.com/doracpphp/artex-offline/intercept"
 	"github.com/doracpphp/artex-offline/notify"
 	"github.com/doracpphp/artex-offline/offline"
+	"gopkg.in/yaml.v3"
 )
 
 // validSkillName checks the agentskills.io name constraints, widened so a skill can
@@ -87,10 +90,18 @@ func pathInt(r *http.Request, name string) (int64, bool) {
 	return n, err == nil
 }
 
-// decodeMaxBytes is the default JSON body cap. Multipart uploads are not capped
-// here; those handlers set their own limit. A smaller MaxBytesReader installed
-// by a handler still wins, because it sits inside this one.
+// decodeMaxBytes is the default JSON body cap. Multipart uploads get the larger
+// maxMultipartBodyBytes here instead; the upload handlers set their own,
+// tighter limit. A smaller MaxBytesReader installed by a handler still wins,
+// because it sits inside this one.
 const decodeMaxBytes = 32 << 20
+
+// maxMultipartBodyBytes caps any request that declares a multipart Content-Type.
+// It is the largest limit an upload handler sets (chat attachments; workspace
+// uploads and skill zips are smaller), so no real upload is refused, while a
+// handler that decodes JSON straight from r.Body can no longer be handed an
+// unbounded body just by labelling the request multipart.
+const maxMultipartBodyBytes = maxChatUpload + chatUploadMultipartOverhead
 
 // limitedBody records a MaxBytesError so a later 400 can be answered as 413.
 type limitedBody struct {
@@ -129,10 +140,17 @@ func (b *bodyLimitWriter) Unwrap() http.ResponseWriter { return b.ResponseWriter
 
 // limitRequestBody caps a non-multipart body at decodeMaxBytes and passes the
 // real ResponseWriter into MaxBytesReader. A handler that then answers 400 for
-// that read is rewritten to 413.
+// that read is rewritten to 413. A multipart body gets the plain upload-sized
+// cap instead: it is not a limitedBody, so decode still applies the JSON cap
+// if a JSON handler receives it, and upload handlers keep their own messages.
 func limitRequestBody(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Body == nil || r.Body == http.NoBody || isMultipart(r) {
+		if r.Body == nil || r.Body == http.NoBody {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if isMultipart(r) {
+			r.Body = http.MaxBytesReader(w, r.Body, maxMultipartBodyBytes)
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -208,7 +226,7 @@ func (s *Server) abortTaskDelete(taskID string) {
 			state := task.lifecycleSnapshot()
 			keepPaused = state.Paused || state.Queued
 			if getErr != nil {
-				log.Printf("[task-delete] task %s failed to read persisted state, restoring the barrier from in-memory state: %v", taskID, getErr)
+				slog.Warn("[task-delete] failed to read persisted state, restoring barrier from in-memory state", "task_id", taskID, "err", getErr)
 			}
 		} else if getErr == nil {
 			// The request targeted a task that does not exist. Do not retain a
@@ -253,6 +271,11 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 
 	if err := s.drainTaskSideQuestions(drainCtx, id); err != nil {
 		writeErr(w, http.StatusConflict, err.Error())
+		return
+	}
+	if err := s.releaseTaskSandbox(r.Context(), id); err != nil {
+		slog.Warn("[task-delete] sandbox cleanup failed", "task_id", id, "err", err)
+		writeErr(w, http.StatusServiceUnavailable, "sandbox cleanup failed; retry task deletion when the runner is available")
 		return
 	}
 	result, err := s.m.DeleteTask(id, opts)
@@ -362,7 +385,7 @@ func (s *Server) pgCreateAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	// starter prompt so the editor shows something editable from the start.
 	if err := pg.SeedPromptIfEmpty(a.ID, agent.DefaultAssistantPrompt); err != nil {
-		log.Printf("[agents] failed to seed starter prompt for %s: %v", a.Key, err)
+		slog.Error("[agents] failed to seed starter prompt", "agent", a.Key, "err", err)
 	}
 	writeJSON(w, 200, agentDTO(a))
 }
@@ -410,10 +433,10 @@ func (s *Server) pgDeleteAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := pg.RemoveAgentFromToolBindings(a.Key); err != nil {
-		log.Printf("[agents] failed to clean up tool bindings for %s: %v", a.Key, err)
+		slog.Error("[agents] failed to clean up tool bindings", "agent", a.Key, "err", err)
 	}
 	if err := pg.DeleteTriggersForAgent(a.Key); err != nil {
-		log.Printf("[agents] failed to clean up triggers for %s: %v", a.Key, err)
+		slog.Error("[agents] failed to clean up triggers", "agent", a.Key, "err", err)
 	}
 	writeJSON(w, 200, map[string]any{"deleted": a.Key})
 }
@@ -481,20 +504,14 @@ func (s *Server) pgSaveAgentConfig(w http.ResponseWriter, r *http.Request) {
 		profileChanged = true
 	}
 	if req.MaxTurns != nil {
-		mt := *req.MaxTurns
-		if mt < 0 {
-			mt = 0
-		}
+		mt := max(*req.MaxTurns, 0)
 		if err := pg.SetAgentMaxTurns(a.Key, mt); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
 	}
 	if req.RunSeconds != nil {
-		rs := *req.RunSeconds
-		if rs < 0 {
-			rs = 0
-		}
+		rs := max(*req.RunSeconds, 0)
 		if err := pg.SetAgentRunSeconds(a.Key, rs); err != nil {
 			writeErr(w, 500, err.Error())
 			return
@@ -539,12 +556,7 @@ func (s *Server) pgSaveAgentConfig(w http.ResponseWriter, r *http.Request) {
 	// web search). Rebuild them even when no global profile is configured.
 	s.invalidateTaskAgents()
 	// rebuild the live agents so the new max_turns/run_seconds/binding apply without a restart.
-	s.cfgMu.Lock()
-	cfg, on := s.llmCfg, s.llmOn
-	s.cfgMu.Unlock()
-	if on {
-		_ = s.applyLLM(cfg)
-	}
+	_, _, _ = s.reloadLLM(s.currentLLMConfig)
 	resp := map[string]any{"ok": true}
 	if req.MaxTurns != nil {
 		resp["max_turns"] = *req.MaxTurns
@@ -662,10 +674,7 @@ func (s *Server) pgSaveWrapup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if body.MaxTurns != nil {
-		n := *body.MaxTurns
-		if n < 0 {
-			n = 0
-		}
+		n := max(*body.MaxTurns, 0)
 		if err := pg.SetAgentWrapupMaxTurns(a.Key, n); err != nil {
 			writeErr(w, 500, err.Error())
 			return
@@ -713,10 +722,7 @@ func (s *Server) pgSaveTaskTimeoutWrapup(w http.ResponseWriter, r *http.Request)
 	}
 	turns := a.TaskTimeoutWrapupMaxTurns // keep the existing value when not provided
 	if body.MaxTurns != nil {
-		turns = *body.MaxTurns
-		if turns < 0 {
-			turns = 0
-		}
+		turns = max(*body.MaxTurns, 0)
 	}
 	if err := pg.SetAgentTaskTimeoutWrapup(a.Key, body.Prompt, turns); err != nil {
 		writeErr(w, 500, err.Error())
@@ -829,6 +835,79 @@ func (s *Server) pgSetAgentVisibility(w http.ResponseWriter, r *http.Request) {
 
 // ---------- tools (built-in tool catalog) ----------
 
+const oldTraceSearchDescription = "Keyword-search (q) across the execution traces of this task's other intents - use when task_brief and recorded facts are missing a raw detail (a path, token, or error) that an earlier worker observed. " +
+	"Your own intent's steps are automatically excluded (those are already in your context)." +
+	"Returns only the matching steps' summaries (summary≤100 chars), each with its intent_id; then fetch full content via get_worker_trace(intent_id, step_ids=[...])."
+
+func isTraceSearchTool(row *db.Tool) bool {
+	return row.System && row.Kind == "builtin" && row.Key == "search_all_worker_traces"
+}
+
+// The editor historically accepted arbitrary numbers for integer defaults.
+// Omit invalid defaults from the in-memory copy and reject them on save.
+func decodeTraceSearchSchema(raw json.RawMessage) (schema map[string]any, validLimit bool) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&schema); err != nil {
+		return nil, false
+	}
+	props, _ := schema["properties"].(map[string]any)
+	limit, _ := props["limit"].(map[string]any)
+	if limit["default"] == nil {
+		return schema, true
+	}
+	number, _ := limit["default"].(json.Number)
+	// JSONB can retain a zero fraction (5.0). Accept it without rounding
+	// a fractional default like 5.0000000000000001 to an integer.
+	if whole, fraction, ok := strings.Cut(number.String(), "."); ok && strings.Trim(fraction, "0") == "" {
+		number = json.Number(whole)
+	}
+	n, err := number.Int64()
+	if err != nil || n < 1 || n > 100 {
+		delete(limit, "default")
+		return schema, false
+	}
+	return schema, true
+}
+
+// Present the current search contract to both catalog readers without writing
+// it back. A rollback can then read the original row with its old semantics.
+func applyTraceSearchDefaults(row *db.Tool) {
+	if !isTraceSearchTool(row) {
+		return
+	}
+	schema, validLimit := decodeTraceSearchSchema(row.Schema)
+	props, ok := schema["properties"].(map[string]any)
+	if !ok {
+		return
+	}
+	tool := agent.NewToolSet(nil, "").SearchWorkerTracesTool()
+	if row.Description == oldTraceSearchDescription {
+		row.Description = tool.Description()
+	}
+	changed := !validLimit
+	defaults := tool.InputSchema()["properties"].(map[string]any)
+	if _, present := props["include_detail"]; !present {
+		props["include_detail"] = defaults["include_detail"]
+		changed = true
+	}
+	for name, old := range map[string]string{
+		"q":     "keyword (searched in all work steps' summaries + full output)",
+		"limit": "return cap, default 100 (optional)",
+	} {
+		field, _ := props[name].(map[string]any)
+		if field["description"] == old {
+			field["description"] = defaults[name].(map[string]any)["description"]
+			changed = true
+		}
+	}
+	if changed {
+		if raw, err := json.Marshal(schema); err == nil {
+			row.Schema = raw
+		}
+	}
+}
+
 func (s *Server) pgListTools(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -843,6 +922,7 @@ func (s *Server) pgListTools(w http.ResponseWriter, r *http.Request) {
 		ts = []*db.Tool{}
 	}
 	for _, tool := range ts {
+		applyTraceSearchDefaults(tool)
 		if !tool.System {
 			tool.Exec = maskToolExec(tool.Exec)
 		}
@@ -851,7 +931,7 @@ func (s *Server) pgListTools(w http.ResponseWriter, r *http.Request) {
 	// catalog query, so agent assembly never pays for this aggregate.
 	counts, countErr := pg.ToolUsageCounts()
 	if countErr != nil {
-		log.Printf("[tools] failed to read call stats: %v", countErr)
+		slog.Warn("[tools] failed to read call stats", "err", countErr)
 	} else {
 		for _, tool := range ts {
 			tool.Calls = counts[tool.Key]
@@ -889,6 +969,12 @@ func (s *Server) pgUpdateTool(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	if isTraceSearchTool(cur) && len(body.Schema) > 0 {
+		if _, ok := decodeTraceSearchSchema(body.Schema); !ok {
+			writeErr(w, 400, "limit default must be an integer from 1 to 100")
+			return
+		}
+	}
 	agents, _ := json.Marshal(body.Agents)
 	if err := pg.UpdateTool(key, body.Description, body.Schema, agents, body.Enabled); err != nil {
 		writeErr(w, 500, err.Error())
@@ -917,6 +1003,16 @@ func (s *Server) pgResetTool(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, 200, map[string]any{"ok": true})
+		return
+	}
+	if key == "dnslog" {
+		tool := s.dnslogTool()
+		schema, _ := json.Marshal(tool.InputSchema())
+		if err := pg.UpsertToolForce(key, tool.Description(), schema, json.RawMessage(`["worker","planner","pentest","assistant"]`)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		writeJSON(w, 200, map[string]bool{"ok": true})
 		return
 	}
 	// orchestration/platform tools (auto agent) — default-bind to "auto".
@@ -1072,7 +1168,7 @@ func (s *Server) pgSaveMCP(w http.ResponseWriter, r *http.Request) {
 		m.ID = id
 		ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 		if derr := s.discoverAndCacheMCP(ctx, &m); derr != nil {
-			log.Printf("[mcp] tool discovery after adding %s failed: %v", m.Name, derr)
+			slog.Error("[mcp] tool discovery failed after adding mcp", "mcp", m.Name, "err", derr)
 		}
 		cancel()
 	}
@@ -1183,7 +1279,7 @@ func (s *Server) fsListSkills(w http.ResponseWriter, r *http.Request) {
 	if s.m.pg != nil {
 		stats, err := s.m.pg.SkillStats()
 		if err != nil {
-			log.Printf("[skills] failed to read call stats: %v", err)
+			slog.Warn("[skills] failed to read call stats", "err", err)
 		}
 		for _, st := range stats {
 			statBySkill[st.Skill] = st
@@ -1228,7 +1324,8 @@ func (s *Server) fsSkillUsage(w http.ResponseWriter, r *http.Request) {
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	calls, err := pg.RecentSkillCalls(name, limit)
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		slog.Error("[skills] failed to read recent calls", "skill", name, "err", err)
+		writeErr(w, 500, "failed to load skill usage")
 		return
 	}
 	writeJSON(w, 200, map[string]any{"calls": calls})
@@ -1244,7 +1341,8 @@ func (s *Server) fsMissingSkills(w http.ResponseWriter, r *http.Request) {
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	missing, err := pg.MissingSkillStats(limit)
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		slog.Error("[skills] failed to read missing stats", "err", err)
+		writeErr(w, 500, "failed to load missing skills")
 		return
 	}
 	writeJSON(w, 200, map[string]any{"missing": missing})
@@ -1312,11 +1410,7 @@ func (s *Server) fsCreateSkill(w http.ResponseWriter, r *http.Request) {
 	}
 	// mcps: MCP servers this skill unlocks on load (skill-gated deferred tools).
 	if mcps := cleanStrs(body.MCPs); len(mcps) > 0 {
-		quoted := make([]string, len(mcps))
-		for i, m := range mcps {
-			quoted[i] = yamlScalar(m)
-		}
-		fmt.Fprintf(&sb, "mcps: %s\n", strings.Join(quoted, ", "))
+		fmt.Fprintf(&sb, "mcps: %s\n", yamlNameList(mcps))
 	}
 	sb.WriteString("---\n")
 	if strings.TrimSpace(body.Instructions) != "" {
@@ -1346,8 +1440,7 @@ func (s *Server) fsCreateSkill(w http.ResponseWriter, r *http.Request) {
 // fsUpdateSkillMeta rewrites the SKILL.md frontmatter fields that are safe to
 // change without touching the instruction body: mcps, license, compatibility,
 // description. Only fields present in the request body are updated; omitted
-// fields are left as-is (the whole frontmatter is reconstructed from the
-// parsed values, so the write is a clean replace, not a line-patch).
+// fields are left as-is, byte for byte.
 func (s *Server) fsUpdateSkillMeta(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	if !validSkillName(name) {
@@ -1395,13 +1488,33 @@ func (s *Server) fsUpdateSkillMeta(w http.ResponseWriter, r *http.Request) {
 }
 
 // yamlScalar renders one frontmatter scalar so the emitted YAML is valid by
-// construction: plain-safe tokens stay bare, everything else is single-quoted
+// construction: tokens that read back as written stay bare, everything else is single-quoted
 // with internal quotes doubled (YAML single-quote escaping).
 func yamlScalar(s string) string {
 	if s != "" && !strings.ContainsAny(s, ":#{}[]&*!|>'\"%@`,\n") && !strings.HasPrefix(s, " ") && !strings.HasSuffix(s, " ") {
-		return s
+		var m map[string]any // "- x" would start a list, and "null" is no text
+		if yaml.Unmarshal([]byte("k: "+s), &m) == nil && m["k"] == s {
+			return s
+		}
+	}
+	if strings.ContainsAny(s, "\r\n\u0085\u2028\u2029") { // single quotes would fold the line breaks
+		b, _ := json.Marshal(s) // a JSON string is a double-quoted YAML scalar
+		return strings.ReplaceAll(string(b), "\u0085", `\u0085`)
 	}
 	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+}
+
+// yamlNameList renders names as a comma-separated scalar, or as a YAML list when
+// a name needs quotes: the skill loader reads both, and keeps list items as written.
+func yamlNameList(names []string) string {
+	quoted := make([]string, len(names))
+	for i, n := range names {
+		quoted[i] = yamlScalar(n)
+	}
+	if slices.Equal(quoted, names) {
+		return strings.Join(names, ", ")
+	}
+	return "[" + strings.Join(quoted, ", ") + "]"
 }
 
 // verifySkillFile re-loads a written SKILL.md with the real skill parser and
@@ -1418,7 +1531,7 @@ func verifySkillFile(skillPath, wantName string, wantMCPs []string) error {
 		if s.Name != wantName {
 			return fmt.Errorf("parsed name %q != written %q (frontmatter did not parse; the name fell back to the directory)", s.Name, wantName)
 		}
-		if len(wantMCPs) > 0 && len(s.MCPs) != len(wantMCPs) {
+		if len(wantMCPs) > 0 && !slices.Equal(s.MCPs, wantMCPs) {
 			return fmt.Errorf("parsed mcps %v != written %v", s.MCPs, wantMCPs)
 		}
 		return nil
@@ -1438,21 +1551,49 @@ func warnBrokenSkills(dir string) {
 		if s.Dir == "" || s.Name == filepath.Base(s.Dir) {
 			continue
 		}
-		log.Printf("[skill] %s: frontmatter did not parse (loaded under the directory name; description and mcps are empty) - fix the YAML in %s", s.Name, filepath.Join(s.Dir, "SKILL.md"))
+		slog.Warn("[skill] frontmatter did not parse (loaded under directory name; fix YAML in SKILL.md)", "skill", s.Name, "path", filepath.Join(s.Dir, "SKILL.md"))
 	}
 }
 
-// rewriteSkillFrontmatter parses the SKILL.md YAML frontmatter and replaces the
-// fields given as non-nil pointers. The instruction body (after the closing ---) is
-// preserved verbatim. Returns an error if the file has no recognisable frontmatter.
+// frontmatterKeys returns the top-level keys of the frontmatter lines by line
+// index, and the indentation they share. The YAML parser finds them, so a value
+// that continues on lines that look like keys is not split. In a header that is
+// not a valid block mapping every unindented "key:" line counts, so an update
+// can repair it.
+func frontmatterKeys(lines []string) (keys map[int]string, indent string) {
+	keys = map[int]string{}
+	// YAML also breaks lines at these runes, which would shift the numbers.
+	src := strings.NewReplacer("\r", "", "\u0085", " ", "\u2028", " ", "\u2029", " ").Replace(strings.Join(lines, "\n"))
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte(src), &doc); err == nil && len(doc.Content) == 1 &&
+		doc.Content[0].Kind == yaml.MappingNode && doc.Content[0].Style&yaml.FlowStyle == 0 {
+		root := doc.Content[0].Content
+		for i := 0; i < len(root); i += 2 {
+			keys[root[i].Line-1] = root[i].Value
+		}
+		return keys, strings.Repeat(" ", root[0].Column-1)
+	}
+	for i, l := range lines {
+		if key, _, ok := strings.Cut(l, ":"); ok && !strings.ContainsAny(l[:1], " \t#") && !strings.HasPrefix(l, "- ") {
+			keys[i] = strings.TrimSpace(key)
+		}
+	}
+	return keys, ""
+}
+
+// rewriteSkillFrontmatter replaces the SKILL.md frontmatter fields given as
+// non-nil pointers. Every other line, including the instruction body after the
+// closing ---, is preserved verbatim. Returns an error if the file has no
+// recognisable frontmatter, or has valid YAML that a line edit would damage.
 func rewriteSkillFrontmatter(content []byte, mcps *[]string, description, license, compatibility *string) ([]byte, error) {
 	lines := strings.Split(string(content), "\n")
 	if len(lines) < 2 || strings.TrimSpace(lines[0]) != "---" {
 		return nil, fmt.Errorf("SKILL.md has no YAML frontmatter")
 	}
+	// Close where the skill loader does: an indented --- is block scalar content.
 	fmEnd := -1
 	for i := 1; i < len(lines); i++ {
-		if strings.TrimSpace(lines[i]) == "---" {
+		if strings.HasPrefix(lines[i], "---") {
 			fmEnd = i
 			break
 		}
@@ -1460,67 +1601,106 @@ func rewriteSkillFrontmatter(content []byte, mcps *[]string, description, licens
 	if fmEnd < 0 {
 		return nil, fmt.Errorf("SKILL.md frontmatter is not closed")
 	}
-	// Collect existing key → value from frontmatter (preserve unknown keys)
-	type kv struct{ k, v string }
-	var pairs []kv
-	for _, l := range lines[1:fmEnd] {
-		if idx := strings.IndexByte(l, ':'); idx >= 0 {
-			pairs = append(pairs, kv{strings.TrimSpace(l[:idx]), strings.TrimSpace(l[idx+1:])})
-		} else if strings.TrimSpace(l) != "" {
-			pairs = append(pairs, kv{"", l}) // preserve non-key lines verbatim
+	// Group the lines into entries: the line of a top-level key plus everything
+	// up to the next one (block scalars, nested maps and lists, comments).
+	type entry struct {
+		key   string
+		lines []string
+	}
+	keys, indent := frontmatterKeys(lines[1:fmEnd])
+	var entries []entry
+	for i, l := range lines[1:fmEnd] {
+		if key, ok := keys[i]; ok {
+			entries = append(entries, entry{key: key})
+		} else if len(entries) == 0 {
+			entries = append(entries, entry{})
 		}
+		last := &entries[len(entries)-1]
+		last.lines = append(last.lines, l)
+	}
+	eol := ""
+	if strings.HasSuffix(lines[0], "\r") {
+		eol = "\r"
+	}
+	// want is what the edited header must parse to.
+	var want map[any]any
+	valid := yaml.Unmarshal([]byte(strings.Join(lines[1:fmEnd], "\n")), &want) == nil && want != nil
+	expect := func(key, val string) {
+		if valid {
+			delete(want, key)
+			_ = yaml.Unmarshal([]byte(key+": "+val), &want)
+		}
+	}
+	// trailing returns the blank and top-level comment lines that close an entry.
+	// They introduce what follows, so replacing the entry keeps them. A quoted
+	// value can also end on a line that starts with #: without it, the entry no
+	// longer parses, and nothing is kept.
+	trailing := func(ls []string) []string {
+		i, comment := len(ls), false
+		for i > 1 && (strings.TrimSpace(ls[i-1]) == "" || strings.HasPrefix(ls[i-1], "#") || strings.HasPrefix(ls[i-1], indent+"#")) {
+			i--
+			comment = comment || strings.TrimSpace(ls[i]) != ""
+		}
+		if comment {
+			var n yaml.Node
+			err := yaml.Unmarshal([]byte(strings.Join(ls[:i], "\n")), &n)
+			if err != nil && !strings.Contains(err.Error(), "unknown anchor") {
+				return nil
+			}
+		}
+		return ls[i:]
+	}
+	add := func(key, val string) {
+		entries = append(entries, entry{key, []string{indent + key + ": " + val + eol}})
 	}
 	// Apply updates (nil pointer = no change)
 	applyStr := func(key string, val *string) {
 		if val == nil {
 			return
 		}
-		for i, p := range pairs {
-			if p.k == key {
-				pairs[i].v = yamlScalar(strings.TrimSpace(*val))
+		v := yamlScalar(strings.TrimSpace(*val))
+		expect(key, v)
+		for i, e := range entries {
+			if e.key == key {
+				entries[i].lines = append([]string{indent + key + ": " + v + eol}, trailing(e.lines)...)
 				return
 			}
 		}
-		pairs = append(pairs, kv{key, yamlScalar(strings.TrimSpace(*val))})
+		add(key, v)
 	}
 	applyStr("description", description)
 	applyStr("license", license)
 	applyStr("compatibility", compatibility)
 	if mcps != nil {
-		cleaned := cleanStrs(*mcps)
-		// Remove existing mcps line
-		filtered := pairs[:0]
-		for _, p := range pairs {
-			if p.k != "mcps" {
-				filtered = append(filtered, p)
+		// Remove the existing mcps entry
+		delete(want, "mcps")
+		for i, e := range entries {
+			if e.key == "mcps" {
+				entries[i] = entry{lines: trailing(e.lines)}
 			}
 		}
-		pairs = filtered
-		if len(cleaned) > 0 {
-			quoted := make([]string, len(cleaned))
-			for i, m := range cleaned {
-				quoted[i] = yamlScalar(m)
-			}
-			pairs = append(pairs, kv{"mcps", strings.Join(quoted, ", ")})
+		if cleaned := cleanStrs(*mcps); len(cleaned) > 0 {
+			v := yamlNameList(cleaned)
+			expect("mcps", v)
+			add("mcps", v)
 		}
 	}
-	// Reconstruct
-	var sb strings.Builder
-	sb.WriteString("---\n")
-	for _, p := range pairs {
-		if p.k == "" {
-			sb.WriteString(p.v)
-		} else {
-			fmt.Fprintf(&sb, "%s: %s", p.k, p.v)
+	// Reconstruct: opening line, entries, then the closing line and body
+	out := []string{lines[0]}
+	for _, e := range entries {
+		out = append(out, e.lines...)
+	}
+	// Some valid layouts cannot be edited line by line: a {...} header, "? key"
+	// entries, a "..." marker, an anchor used by another field. Refuse them.
+	if valid {
+		got := map[any]any{}
+		// Compared as text, where a NaN equals itself.
+		if err := yaml.Unmarshal([]byte(strings.Join(out[1:], "\n")), &got); err != nil || fmt.Sprintf("%#v", got) != fmt.Sprintf("%#v", want) {
+			return nil, fmt.Errorf("SKILL.md frontmatter has a layout that cannot be edited here; edit the file directly")
 		}
-		sb.WriteByte('\n')
 	}
-	sb.WriteString("---\n")
-	// Body (lines after closing ---)
-	if fmEnd+1 < len(lines) {
-		sb.WriteString(strings.Join(lines[fmEnd+1:], "\n"))
-	}
-	return []byte(sb.String()), nil
+	out = append(out, lines[fmEnd:]...)
+	return []byte(strings.Join(out, "\n")), nil
 }
 
 // zip-upload safety caps (defeat zip bombs / runaway archives).
@@ -1682,7 +1862,7 @@ func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 500, err.Error())
 			return
 		}
-		out, err := os.Create(dst)
+		out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
 		if err != nil {
 			rc.Close()
 			writeErr(w, 500, err.Error())
@@ -1706,6 +1886,21 @@ func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := filepath.WalkDir(tmp, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			return os.Chmod(p, 0o755)
+		}
+		if d.Type().IsRegular() {
+			return os.Chmod(p, 0o644)
+		}
+		return nil
+	}); err != nil {
+		writeErr(w, 500, "installation failed: "+err.Error())
+		return
+	}
 	if overwrite {
 		_ = os.RemoveAll(skillPath)
 	}
@@ -2030,7 +2225,8 @@ func (s *Server) pgSkillVisibility(w http.ResponseWriter, r *http.Request) {
 	}
 	agents, err := pg.SkillAgents(r.PathValue("name"))
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		slog.Error("[skills] failed to read visibility", "skill", r.PathValue("name"), "err", err)
+		writeErr(w, 500, "failed to load skill visibility")
 		return
 	}
 	writeJSON(w, 200, map[string]any{"agents": idStrings(agents)})
@@ -2051,7 +2247,8 @@ func (s *Server) pgToggleSkillVisibility(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if err := pg.ToggleSkillVisibility(body.AgentID, body.SkillName, body.Visible); err != nil {
-		writeErr(w, 500, err.Error())
+		slog.Error("[skills] failed to toggle visibility", "skill", body.SkillName, "err", err)
+		writeErr(w, 500, "failed to update skill visibility")
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
@@ -2122,10 +2319,22 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	// would get wrong — legacy/partial clients that never send it stay streaming.
 	var body struct {
 		db.LLMProfile
-		APIKey             string `json:"api_key"`
-		CustomHeaders      string `json:"custom_headers"`
-		ClearCustomHeaders bool   `json:"clear_custom_headers"`
-		Streaming          *bool  `json:"streaming"`
+		SessionHeaderKey      *string `json:"session_header_key"`
+		SessionHeaderMode     *string `json:"session_header_mode"`
+		SessionRecoveryMode   *string `json:"session_recovery_mode"`
+		PromptCacheKeyMode    *string `json:"prompt_cache_key_mode"`
+		APIKey                string  `json:"api_key"`
+		CustomHeaders         string  `json:"custom_headers"`
+		ClearCustomHeaders    bool    `json:"clear_custom_headers"`
+		Streaming             *bool   `json:"streaming"`
+		ExtraBody             *string `json:"extra_body"`
+		RequestTimeoutSeconds *int    `json:"request_timeout_seconds"`
+		// Prices shadow the embedded fields so an omitted one keeps the stored
+		// value instead of resetting it to 0 (every save rewrites all four).
+		PriceInputPerM      *float64 `json:"price_input_per_m"`
+		PriceOutputPerM     *float64 `json:"price_output_per_m"`
+		PriceCacheReadPerM  *float64 `json:"price_cache_read_per_m"`
+		PriceCacheWritePerM *float64 `json:"price_cache_write_per_m"`
 	}
 	if err := decode(w, r, &body); err != nil {
 		writeErr(w, 400, err.Error())
@@ -2133,28 +2342,73 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	}
 	p := body.LLMProfile
 	p.APIKey = body.APIKey
+	var stored *db.LLMProfile
+	if p.ID != 0 {
+		var err error
+		stored, err = pg.ProfileByID(p.ID)
+		if err != nil {
+			writeErr(w, 500, "load provider settings failed: "+err.Error())
+			return
+		}
+		if stored == nil {
+			writeErr(w, 404, "LLM profile not found")
+			return
+		}
+	}
+	key, opts, affinityErr := resolveAffinityInput(affinityInput{body.SessionHeaderKey, body.SessionHeaderMode, body.SessionRecoveryMode, body.PromptCacheKeyMode}, stored)
+	if affinityErr != nil {
+		writeErr(w, 400, affinityErr.Error())
+		return
+	}
+	p.SessionHeaderKey, p.Options = key, opts
+	if p.PromptCacheKeyMode == "session" && p.Format != "openai" && p.Format != "openai-responses" && p.Format != "ollama" {
+		writeErr(w, 400, "prompt_cache_key requires Chat Completions or Responses")
+		return
+	}
 	p.CustomHeaders = body.CustomHeaders
 	p.ClearCustomHeaders = body.ClearCustomHeaders
+	// Resolve a masked proxy before comparing routes, so omitted extra arguments
+	// are kept only when the request still targets the saved endpoint and proxy.
+	if isMaskedSecret(p.Proxy) {
+		if stored == nil {
+			writeErr(w, 400, "proxy is a masked placeholder but no stored proxy to keep; enter the proxy or clear it")
+			return
+		}
+		p.Proxy = stored.Proxy
+	}
+	sameRoute := stored != nil && sameLLMRoute(p.Format, p.BaseURL, p.Proxy, stored.Format, stored.BaseURL, stored.Proxy)
+	p.ExtraBody = resolveExtraBody(body.ExtraBody, stored, sameRoute)
+	extra, err := agent.ParseExtraBody(p.ExtraBody)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	if len(extra) > 0 && p.Format != "openai-responses" {
+		writeErr(w, 400, "extra arguments require the OpenAI Responses format")
+		return
+	}
+	// A blank api_key keeps the stored key (db.SaveProfile). That key may only
+	// stay with the provider, endpoint and proxy it was saved for, whatever the
+	// format: a changed route needs the key entered again.
+	if stored != nil && !sameRoute {
+		if strings.TrimSpace(p.APIKey) == "" {
+			if p.Format == "bedrock-gateway" {
+				writeErr(w, 400, "enter the bearer token when changing the Bedrock gateway endpoint or proxy")
+				return
+			}
+			if stored.APIKey != "" {
+				writeErr(w, 400, "enter the API key when changing the provider, base URL or proxy; the saved key is only sent over the route it was saved for")
+				return
+			}
+		}
+		if p.Format == "bedrock-gateway" && p.CustomHeaders == "" {
+			p.ClearCustomHeaders = true
+		}
+	}
 	if p.Format == "bedrock-gateway" {
 		if _, err := agent.ParseBedrockGatewayHeaders(p.CustomHeaders); err != nil {
 			writeErr(w, 400, err.Error())
 			return
-		}
-		if p.ID != 0 {
-			stored, err := pg.ProfileByID(p.ID)
-			if err != nil {
-				writeErr(w, 500, err.Error())
-				return
-			}
-			if stored != nil && !sameLLMEndpoint(p.Format, p.BaseURL, stored.Format, stored.BaseURL) {
-				if strings.TrimSpace(p.APIKey) == "" {
-					writeErr(w, 400, "enter the bearer token when changing the Bedrock gateway endpoint")
-					return
-				}
-				if p.CustomHeaders == "" {
-					p.ClearCustomHeaders = true
-				}
-			}
 		}
 	} else if p.CustomHeaders != "" {
 		writeErr(w, 400, "custom headers require the Bedrock gateway format")
@@ -2163,15 +2417,9 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 		p.ClearCustomHeaders = true
 	}
 	p.Streaming = body.Streaming == nil || *body.Streaming
-	// The list returns the proxy masked: the placeholder sent back keeps the
-	// stored proxy and is never stored itself.
-	if isMaskedSecret(p.Proxy) {
-		stored, err := pg.ProfileByID(p.ID)
-		if p.ID == 0 || err != nil || stored == nil {
-			writeErr(w, 400, "proxy is a masked placeholder but no stored proxy to keep; enter the proxy or clear it")
-			return
-		}
-		p.Proxy = stored.Proxy
+	p.KeepRequestTimeout = body.RequestTimeoutSeconds == nil
+	if body.RequestTimeoutSeconds != nil {
+		p.RequestTimeoutSeconds = *body.RequestTimeoutSeconds
 	}
 	// Output cap: negative values are meaningless, clamp to zero (= do not send the
 	// field). The field-name switch only matters for Chat Completions — anthropic and
@@ -2179,6 +2427,25 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	if p.MaxTokens < 0 {
 		p.MaxTokens = 0
 	}
+	// The profile loaded above also preserves omitted prices.
+	var old db.LLMProfile
+	if stored != nil {
+		old = *stored
+	}
+	price := func(in, out *float64, kept float64) {
+		switch {
+		case in != nil:
+			*out = max(*in, 0)
+		case stored != nil:
+			*out = kept
+		default:
+			*out = 0
+		}
+	}
+	price(body.PriceInputPerM, &p.PriceInputPerM, old.PriceInputPerM)
+	price(body.PriceOutputPerM, &p.PriceOutputPerM, old.PriceOutputPerM)
+	price(body.PriceCacheReadPerM, &p.PriceCacheReadPerM, old.PriceCacheReadPerM)
+	price(body.PriceCacheWritePerM, &p.PriceCacheWritePerM, old.PriceCacheWritePerM)
 	if p.Format != "openai" || p.MaxTokensField != llm.MaxTokensFieldCompletion {
 		p.MaxTokensField = ""
 	}
@@ -2190,12 +2457,18 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.UserAgent = ua
+	// The endpoint and proxy pass the connection test's guard; the run-time
+	// client enforces it again on every request (guardModelConfig).
+	if err := s.checkModelRoute(r.Context(), agent.ConfigFrom(p.Format, p.Model, p.BaseURL, "", p.Proxy)); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
 	if p.Format == "bedrock-gateway" {
 		validate := agent.ConfigFrom(p.Format, p.Model, p.BaseURL, p.APIKey, p.Proxy)
 		validate.CustomHeaders = p.CustomHeaders
 		if p.ID != 0 {
 			stored, _ := pg.ProfileByID(p.ID)
-			if stored != nil && sameLLMEndpoint(p.Format, p.BaseURL, stored.Format, stored.BaseURL) {
+			if stored != nil && sameLLMRoute(p.Format, p.BaseURL, p.Proxy, stored.Format, stored.BaseURL, stored.Proxy) {
 				if validate.APIKey == "" {
 					validate.APIKey = stored.APIKey
 				}
@@ -2221,15 +2494,20 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	// Editing a profile rebuilds any task pinned to it on its next round. Reapply
-	// the active profile too: the global fallback and explicit task chains must
-	// repopulate the same provider-cache entry and therefore share one limiter.
-	s.invalidateProfileAgents()
-	// Hot-apply. Not just when the ACTIVE profile changed: with failover on, any
-	// profile's key/model/priority/pool_exclude edit reshapes the chain, so the
-	// engine's provider has to be rebuilt either way.
-	s.reapplyActiveProfile()
-	writeJSON(w, 200, map[string]any{"id": id})
+	// Even a standby edit can change the active failover chain.
+	writeJSON(w, 200, map[string]any{
+		"id":                      id,
+		"request_timeout_seconds": p.RequestTimeoutSeconds,
+		"active_profile_reload":   s.reapplyActiveProfile(),
+	})
+}
+
+// A retry must not resubmit an old draft or change which profile is active.
+func (s *Server) pgReloadActiveProfile(w http.ResponseWriter, r *http.Request) {
+	if s.pg(w) == nil {
+		return
+	}
+	writeJSON(w, 200, map[string]any{"active_profile_reload": s.reapplyActiveProfile()})
 }
 
 // pgGetLLMRetryPolicy returns the global retry policy (per-layer counts +
@@ -2306,7 +2584,7 @@ func (s *Server) restoreTasksAfterProfileDelete(pg *db.DB) {
 				// paused task remains paused and terminal tasks remain immutable.
 				if !isTerminalStatus(task.lifecycleSnapshot().Status) && s.taskRuntimeAvailable(task, "planner", "worker") {
 					if _, reopenErr := task.Store.ReopenIntentsByBlockedReason(db.IntentBlockedLLMQuota); reopenErr != nil {
-						log.Printf("[llm-profile] task %s reopen quota-blocked intents after profile delete: %v", task.ID, reopenErr)
+						slog.Warn("[llm-profile] reopen quota-blocked intents failed after profile delete", "task_id", task.ID, "err", reopenErr)
 					}
 				}
 				task.Notify()
@@ -2331,9 +2609,7 @@ func (s *Server) pgActivateProfile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	s.invalidateProfileAgents() // active change may affect pinned-task fallbacks
-	s.reapplyActiveProfile()    // switch the running engine to the newly activated profile
-	writeJSON(w, 200, map[string]any{"ok": true})
+	writeJSON(w, 200, map[string]any{"ok": true, "active_profile_reload": s.reapplyActiveProfile()})
 }
 
 // pgLLMPoolStatus reports the failover ("round-robin") switches, the resolved chain order
@@ -2419,7 +2695,7 @@ func urlEffectivePort(u *url.URL) (int, bool) {
 
 func parsePrivateModelEndpoints(raw string) map[string]bool {
 	out := map[string]bool{}
-	for _, entry := range strings.Split(raw, ",") {
+	for entry := range strings.SplitSeq(raw, ",") {
 		entry = strings.TrimSpace(entry)
 		if entry == "" {
 			continue
@@ -2593,6 +2869,12 @@ func (g *modelURLGuard) blockDial(_, address string, _ syscall.RawConn) error {
 // resolve strictly to public addresses unless their exact host:port is listed
 // in ARTEX_LLM_PRIVATE_ENDPOINTS. Errors never include resolved IP addresses.
 func (g *modelURLGuard) validateURL(ctx context.Context, rawURL, role string) (*url.URL, error) {
+	return g.validateModelURL(ctx, rawURL, role, false)
+}
+
+// The search probe has no dial hook. Pin its proxy to a validated address
+// so a second lookup cannot change the destination. TLS verification stays on.
+func (g *modelURLGuard) validateModelURL(ctx context.Context, rawURL, role string, pin bool) (*url.URL, error) {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
 		return nil, &modelURLRefusalError{msg: fmt.Sprintf("invalid %s URL", role)}
@@ -2629,6 +2911,9 @@ func (g *modelURLGuard) validateURL(ctx context.Context, rawURL, role string) (*
 		if allowPrivate {
 			g.allowDialAddr(addr, port)
 		}
+		if pin {
+			u.Host = hostPort
+		}
 		return u, nil
 	}
 	if !allowPrivate && !(g.s != nil && g.s.allowLoopbackModels) && (normHost == "localhost" || strings.HasSuffix(normHost, ".localhost")) {
@@ -2648,7 +2933,188 @@ func (g *modelURLGuard) validateURL(ctx context.Context, rawURL, role string) (*
 			g.allowDialAddr(addr, port)
 		}
 	}
+	if pin {
+		u.Host = net.JoinHostPort(addrs[0].String(), strconv.Itoa(port))
+	}
 	return u, nil
+}
+
+// allowDefaultOllama lets the guard dial the exact host:port of the built-in
+// Ollama default. That URL is code-owned, not caller input: caller-supplied
+// URLs are not relaxed.
+func (g *modelURLGuard) allowDefaultOllama() {
+	if du, err := url.Parse(agent.DefaultOllamaBaseURL); err == nil {
+		if addr, err := netip.ParseAddr(du.Hostname()); err == nil {
+			if port, ok := urlEffectivePort(du); ok {
+				g.allowDialAddr(addr, port)
+			}
+		}
+	}
+}
+
+// CheckRedirect is the CheckRedirect of a client dialing through the guard:
+// each redirect target is validated like the original URL. With an HTTP proxy
+// the proxy fetches the target itself, so the dial guard alone would not see it.
+func (g *modelURLGuard) CheckRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= maxModelRedirects {
+		return &modelURLRefusalError{msg: "too many redirects"}
+	}
+	if len(via) > 0 {
+		prev := via[len(via)-1].URL
+		prevScheme := strings.ToLower(prev.Scheme)
+		nextScheme := strings.ToLower(req.URL.Scheme)
+		if nextScheme != prevScheme {
+			if !(prevScheme == "http" && nextScheme == "https" && sameRedirectHost(prev, req.URL)) {
+				return &modelURLRefusalError{msg: "redirect scheme change is not allowed"}
+			}
+		}
+	}
+	if _, err := g.validateURL(req.Context(), req.URL.String(), "redirect"); err != nil {
+		return err
+	}
+	return nil
+}
+
+// modelTransport returns a transport that dials through the guard (every
+// connection, to the target or to the proxy, is checked on the address it
+// connects to), never reads the *_PROXY environment, and uses proxyURL when
+// non-nil. Shared by POST /api/llm/models and POST /api/llm/test.
+func (s *Server) modelTransport(guard *modelURLGuard, proxyURL *url.URL) *http.Transport {
+	var transport *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport = base.Clone()
+	} else {
+		transport = &http.Transport{}
+	}
+	transport.Proxy = nil
+	if proxyURL != nil {
+		transport.Proxy = http.ProxyURL(proxyURL)
+	}
+	if s.modelRootCAs != nil {
+		if transport.TLSClientConfig == nil {
+			transport.TLSClientConfig = &tls.Config{}
+		} else {
+			transport.TLSClientConfig = transport.TLSClientConfig.Clone()
+		}
+		transport.TLSClientConfig.RootCAs = s.modelRootCAs
+	}
+	dialCtx := (&net.Dialer{Timeout: 10 * time.Second, Control: guard.blockDial}).DialContext
+	if s.modelDialContext != nil {
+		dialCtx = s.modelDialContext
+	}
+	transport.DialContext = dialCtx
+	agent.ApplyLLMTransportTimeouts(transport)
+	return transport
+}
+
+// isDefaultOllama reports whether cfg is an Ollama config on the built-in
+// default URL, which an empty base URL becomes. That URL is code-owned.
+func isDefaultOllama(cfg agent.Config) bool {
+	base := strings.TrimSpace(cfg.BaseURL)
+	return cfg.Format == agent.FormatOllama && (base == "" || base == agent.DefaultOllamaBaseURL)
+}
+
+// checkModelRoute applies the connection test's checks to the endpoint and
+// proxy of a model config that is about to be saved: both must pass the model
+// URL guard, except the built-in Ollama default.
+func (s *Server) checkModelRoute(ctx context.Context, cfg agent.Config) error {
+	guard := newModelURLGuard(s)
+	if p := strings.TrimSpace(cfg.Proxy); p != "" {
+		if _, err := guard.validateURL(ctx, p, "proxy"); err != nil {
+			return err
+		}
+	}
+	if isDefaultOllama(cfg) || strings.TrimSpace(cfg.BaseURL) == "" {
+		return nil
+	}
+	_, err := guard.validateURL(ctx, cfg.BaseURL, "endpoint")
+	return err
+}
+
+// guardModelConfig returns cfg with an HTTP client that goes through the model
+// URL guard like the connection test's: the proxy and each request URL are
+// validated before the request is sent, every connection is checked on the
+// address it dials (a name that later resolves to a refused address is still
+// refused), and a redirect is validated and must stay on the configured origin.
+// Every completion provider the server builds uses it, so a stored profile the
+// guard refuses gets no request, and no key, at run time.
+func (s *Server) guardModelConfig(cfg agent.Config) agent.Config {
+	guard := newModelURLGuard(s)
+	checkURL := true
+	if isDefaultOllama(cfg) {
+		guard.allowDefaultOllama()
+		checkURL = false
+	}
+	proxy := strings.TrimSpace(cfg.Proxy)
+	var proxyURL *url.URL
+	if u, err := url.Parse(proxy); proxy != "" && err == nil && (u.Scheme == "http" || u.Scheme == "https") {
+		proxyURL = u
+	}
+	transport := s.modelTransport(guard, proxyURL)
+	transport.ResponseHeaderTimeout, _ = cfg.ResponseTimeouts()
+	cfg.HTTPTransport = &guardedModelTransport{guard: guard, base: transport, proxy: proxy, checkURL: checkURL}
+	cfg.RedirectPolicy = sameOriginModelRedirects{guard: guard}
+	return cfg
+}
+
+// guardedModelTransport validates the proxy and the request URL with the guard
+// before each request (a refused proxy, SOCKS5 included, refuses every request).
+type guardedModelTransport struct {
+	guard    *modelURLGuard
+	base     *http.Transport
+	proxy    string
+	checkURL bool
+}
+
+func (t *guardedModelTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	refuse := func(err error) (*http.Response, error) {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, err
+	}
+	if t.proxy != "" {
+		if _, err := t.guard.validateURL(req.Context(), t.proxy, "proxy"); err != nil {
+			return refuse(err)
+		}
+	}
+	if t.checkURL {
+		if _, err := t.guard.validateURL(req.Context(), req.URL.String(), "endpoint"); err != nil {
+			return refuse(err)
+		}
+	}
+	return t.base.RoundTrip(req)
+}
+
+// sameOriginModelRedirects keeps the model client's own rule, a hop that
+// leaves the configured origin is returned as the final response so the
+// credentials are not replayed there, and validates the others with the guard.
+type sameOriginModelRedirects struct{ guard *modelURLGuard }
+
+func (p sameOriginModelRedirects) CheckRedirect(req *http.Request, via []*http.Request) error {
+	if origin := via[0].URL; !strings.EqualFold(req.URL.Scheme, origin.Scheme) || !strings.EqualFold(req.URL.Host, origin.Host) {
+		return http.ErrUseLastResponse
+	}
+	return p.guard.CheckRedirect(req, via)
+}
+
+type modelTokenLimits struct {
+	ContextWindow   int `json:"context_window,omitempty"`
+	MaxOutputTokens int `json:"max_output_tokens,omitempty"`
+}
+
+// Keep optional metadata independent of ID decoding. Only accept positive JSON
+// integers that fit the profile's integer fields, with model-level values first.
+func firstTokenCount(fields ...json.RawMessage) int {
+	for _, field := range fields {
+		if len(field) == 0 {
+			continue
+		}
+		if n, err := strconv.ParseInt(string(field), 10, 32); err == nil && n > 0 {
+			return int(n)
+		}
+	}
+	return 0
 }
 
 // pgListModels fetches available models from the provider's API endpoint.
@@ -2672,25 +3138,27 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"ok": false, "error": "enter the Bedrock model ID manually; this gateway has no model-list endpoint"})
 		return
 	}
-	// Resolve API key: form input > profile stored key. The stored key is only
-	// sent to the endpoint it was saved for, since base_url comes from the form.
-	apiKey := strings.TrimSpace(req.APIKey)
-	withheld := false
-	if apiKey == "" && req.ProfileID != nil {
+	var storedProfile *db.LLMProfile
+	if req.ProfileID != nil {
 		if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
-			if sameLLMEndpoint(req.Provider, req.BaseURL, p.Format, p.BaseURL) {
-				apiKey = p.APIKey
-			} else {
-				withheld = p.APIKey != ""
-			}
+			storedProfile = p
 		}
 	}
 	if isMaskedSecret(req.Proxy) { // the form echoes the masked proxy: use the stored one
 		req.Proxy = ""
-		if req.ProfileID != nil {
-			if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
-				req.Proxy = p.Proxy
-			}
+		if storedProfile != nil {
+			req.Proxy = storedProfile.Proxy
+		}
+	}
+	// Resolve API key: form input > profile stored key. The stored key is only
+	// sent over the exact endpoint and proxy route it was saved for.
+	apiKey := strings.TrimSpace(req.APIKey)
+	withheld := false
+	if apiKey == "" && storedProfile != nil {
+		if sameLLMRoute(req.Provider, req.BaseURL, req.Proxy, storedProfile.Format, storedProfile.BaseURL, storedProfile.Proxy) {
+			apiKey = storedProfile.APIKey
+		} else {
+			withheld = storedProfile.APIKey != ""
 		}
 	}
 	provider := strings.TrimSpace(req.Provider)
@@ -2698,7 +3166,7 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 	if apiKey == "" && provider != "ollama" {
 		msg := "no API Key provided"
 		if withheld {
-			msg = "no API Key provided: the saved key is only sent to the endpoint it was saved for; enter the key to list models from a different base URL or provider"
+			msg = "no API Key provided: the saved key is only sent over the endpoint and proxy it was saved for; enter the key to list models from a different base URL, provider, or proxy"
 		}
 		writeJSON(w, 200, map[string]any{"ok": false, "error": msg})
 		return
@@ -2786,13 +3254,7 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 	if defaultOllama {
 		// The built-in Ollama default is code-owned, not caller input: allow
 		// dialing its exact host:port without relaxing caller-supplied URLs.
-		if du, err := url.Parse(agent.DefaultOllamaBaseURL); err == nil {
-			if addr, err := netip.ParseAddr(du.Hostname()); err == nil {
-				if port, ok := urlEffectivePort(du); ok {
-					guard.allowDialAddr(addr, port)
-				}
-			}
-		}
+		guard.allowDefaultOllama()
 	} else {
 		for _, c := range candidates {
 			if _, err := guard.validateURL(r.Context(), c.url, "endpoint"); err != nil {
@@ -2803,53 +3265,13 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Build HTTP client with strict dial guard, redirect validation, and optional proxy.
-	var transport *http.Transport
-	if base, ok := http.DefaultTransport.(*http.Transport); ok {
-		transport = base.Clone()
-	} else {
-		transport = &http.Transport{}
-	}
-	transport.Proxy = nil
-	if proxyURL != nil {
-		transport.Proxy = http.ProxyURL(proxyURL)
-	}
-	if s.modelRootCAs != nil {
-		if transport.TLSClientConfig == nil {
-			transport.TLSClientConfig = &tls.Config{}
-		} else {
-			transport.TLSClientConfig = transport.TLSClientConfig.Clone()
-		}
-		transport.TLSClientConfig.RootCAs = s.modelRootCAs
-	}
-	dialCtx := (&net.Dialer{Timeout: 10 * time.Second, Control: guard.blockDial}).DialContext
-	if s.modelDialContext != nil {
-		dialCtx = s.modelDialContext
-	}
-	transport.DialContext = dialCtx
+	transport := s.modelTransport(guard, proxyURL)
 	defer transport.CloseIdleConnections()
 
 	client := &http.Client{
-		Transport: transport,
-		Timeout:   30 * time.Second,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= maxModelRedirects {
-				return &modelURLRefusalError{msg: "too many redirects"}
-			}
-			if len(via) > 0 {
-				prev := via[len(via)-1].URL
-				prevScheme := strings.ToLower(prev.Scheme)
-				nextScheme := strings.ToLower(req.URL.Scheme)
-				if nextScheme != prevScheme {
-					if !(prevScheme == "http" && nextScheme == "https" && sameRedirectHost(prev, req.URL)) {
-						return &modelURLRefusalError{msg: "redirect scheme change is not allowed"}
-					}
-				}
-			}
-			if _, err := guard.validateURL(req.Context(), req.URL.String(), "redirect"); err != nil {
-				return err
-			}
-			return nil
-		},
+		Transport:     transport,
+		Timeout:       30 * time.Second,
+		CheckRedirect: sameOriginModelRedirects{guard: guard}.CheckRedirect,
 	}
 
 	// Try each candidate; return the first that yields a non-empty model list.
@@ -2889,7 +3311,14 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		// Both OpenAI and Anthropic return {"data": [{"id": "..."},...]}.
 		var parsed struct {
 			Data []struct {
-				ID string `json:"id"`
+				ID              string          `json:"id"`
+				ContextWindow   json.RawMessage `json:"context_window"`
+				ContextLength   json.RawMessage `json:"context_length"`
+				MaxOutputTokens json.RawMessage `json:"max_output_tokens"`
+				TopProvider     json.RawMessage `json:"top_provider"`
+				// Gateways that follow the models.dev catalogue shape (for example
+				// opencode.ai/inference/go) nest the model's limits under "limit".
+				Limit json.RawMessage `json:"limit"`
 			} `json:"data"`
 		}
 		if err := json.Unmarshal(body, &parsed); err != nil {
@@ -2897,13 +3326,42 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		models := make([]string, 0, len(parsed.Data))
+		limits := make(map[string]modelTokenLimits)
 		for _, m := range parsed.Data {
-			if m.ID != "" {
-				models = append(models, m.ID)
+			if m.ID == "" {
+				continue
+			}
+			models = append(models, m.ID)
+			var top struct {
+				ContextLength       json.RawMessage `json:"context_length"`
+				MaxCompletionTokens json.RawMessage `json:"max_completion_tokens"`
+			}
+			if len(m.TopProvider) > 0 {
+				_ = json.Unmarshal(m.TopProvider, &top)
+			}
+			var limit struct {
+				Context json.RawMessage `json:"context"`
+				Output  json.RawMessage `json:"output"`
+			}
+			if len(m.Limit) > 0 {
+				_ = json.Unmarshal(m.Limit, &limit)
+			}
+			// Model-level fields win over the provider-level default; limit.* is
+			// the model's own figure, so it comes before top_provider.
+			l := modelTokenLimits{
+				ContextWindow:   firstTokenCount(m.ContextWindow, m.ContextLength, limit.Context, top.ContextLength),
+				MaxOutputTokens: firstTokenCount(m.MaxOutputTokens, limit.Output, top.MaxCompletionTokens),
+			}
+			if l != (modelTokenLimits{}) {
+				limits[m.ID] = l
 			}
 		}
 		if len(models) > 0 {
-			writeJSON(w, 200, map[string]any{"ok": true, "models": models})
+			result := map[string]any{"ok": true, "models": models}
+			if len(limits) > 0 {
+				result["limits"] = limits
+			}
+			writeJSON(w, 200, result)
 			return
 		}
 		emptyOK = true // 200 but no model ids — keep trying other candidates

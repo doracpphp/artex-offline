@@ -2,9 +2,12 @@ package db
 
 import (
 	"fmt"
+	"math"
+	"math/big"
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // Expr is one leaf DSL clause.
@@ -88,8 +91,12 @@ func tokenize(s string) ([]tok, error) {
 	var tokens []tok
 	i := 0
 	for i < len(s) {
-		for i < len(s) && unicode.IsSpace(rune(s[i])) {
-			i++
+		for i < len(s) {
+			r, size := utf8.DecodeRuneInString(s[i:])
+			if !unicode.IsSpace(r) {
+				break
+			}
+			i += size
 		}
 		if i >= len(s) {
 			break
@@ -161,43 +168,31 @@ func (p *dslParser) consume() tok {
 }
 
 func (p *dslParser) parseOr() (*astNode, error) {
-	left, err := p.parseAnd()
-	if err != nil {
-		return nil, err
-	}
-	children := []*astNode{left}
-	for p.peek().kind == tkOr {
-		p.consume()
-		right, err := p.parseAnd()
-		if err != nil {
-			return nil, err
-		}
-		children = append(children, right)
-	}
-	if len(children) == 1 {
-		return children[0], nil
-	}
-	return orNode(children), nil
+	return p.parseChain(tkOr, p.parseAnd, orNode)
 }
 
 func (p *dslParser) parseAnd() (*astNode, error) {
-	left, err := p.parseAtom()
+	return p.parseChain(tkAnd, p.parseAtom, andNode)
+}
+
+func (p *dslParser) parseChain(op string, operand func() (*astNode, error), join func([]*astNode) *astNode) (*astNode, error) {
+	first, err := operand()
 	if err != nil {
 		return nil, err
 	}
-	children := []*astNode{left}
-	for p.peek().kind == tkAnd {
+	children := []*astNode{first}
+	for p.peek().kind == op {
 		p.consume()
-		right, err := p.parseAtom()
+		next, err := operand()
 		if err != nil {
 			return nil, err
 		}
-		children = append(children, right)
+		children = append(children, next)
 	}
 	if len(children) == 1 {
 		return children[0], nil
 	}
-	return andNode(children), nil
+	return join(children), nil
 }
 
 func (p *dslParser) parseAtom() (*astNode, error) {
@@ -244,6 +239,9 @@ func (p *dslParser) parseAtom() (*astNode, error) {
 func ParseDSL(s string) (*astNode, error) {
 	if strings.TrimSpace(s) == "" {
 		return nil, nil
+	}
+	if !utf8.ValidString(s) {
+		return nil, fmt.Errorf("DSL syntax error: invalid UTF-8")
 	}
 	if len(s) > dslMaxLen {
 		return nil, fmt.Errorf("DSL query is too long")
@@ -336,7 +334,14 @@ func (b *whereBuilder) buildLeaf(e Expr) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("task_id requires an integer value: %s", e.Value)
 		}
-		return b.next(n) + " = ANY(task_ids)", nil
+		switch e.Op {
+		case "=", "==":
+			return b.next(n) + " = ANY(task_ids)", nil
+		case "!=":
+			return "NOT (" + b.next(n) + " = ANY(task_ids))", nil
+		default:
+			return "", fmt.Errorf("field %s does not support operator %s", f, e.Op)
+		}
 	}
 
 	// company_id: exact integer
@@ -345,13 +350,27 @@ func (b *whereBuilder) buildLeaf(e Expr) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("company_id requires an integer value: %s", e.Value)
 		}
-		return "company_id = " + b.next(n), nil
+		switch e.Op {
+		case "=", "==":
+			return "company_id = " + b.next(n), nil
+		case "!=":
+			// An asset without a company is not in the excluded company.
+			return "company_id IS DISTINCT FROM " + b.next(n), nil
+		default:
+			return "", fmt.Errorf("field %s does not support operator %s", f, e.Op)
+		}
 	}
 
 	// numeric fields
 	if col, ok := knownNumericFields[f]; ok {
-		n, err := strconv.Atoi(e.Value)
+		// The columns are INTEGER: a wider value would only fail in the database.
+		n, err := strconv.ParseInt(e.Value, 10, 32)
 		if err != nil {
+			// ParseInt reports a range error as soon as the digits overflow, even
+			// when what follows them is not a number, so check the whole value.
+			if _, isInt := new(big.Int).SetString(e.Value, 10); isInt {
+				return "", fmt.Errorf("field %s value out of range: %s (must be between %d and %d)", f, e.Value, math.MinInt32, math.MaxInt32)
+			}
 			return "", fmt.Errorf("field %s requires an integer value: %s", f, e.Value)
 		}
 		op := e.Op
@@ -360,6 +379,10 @@ func (b *whereBuilder) buildLeaf(e Expr) (string, error) {
 		}
 		if op != "=" && op != "!=" && op != ">" && op != ">=" && op != "<" && op != "<=" {
 			return "", fmt.Errorf("field %s does not support operator %s", f, e.Op)
+		}
+		if op == "!=" {
+			// An asset without the field does not have the excluded value.
+			op = "IS DISTINCT FROM"
 		}
 		return fmt.Sprintf("%s %s %s", col, op, b.next(n)), nil
 	}
@@ -370,7 +393,8 @@ func (b *whereBuilder) buildLeaf(e Expr) (string, error) {
 		case "==":
 			return b.next(e.Value) + " = ANY(" + col + ")", nil
 		case "!=":
-			return "NOT (" + b.next(e.Value) + " = ANY(" + col + "))", nil
+			p := b.next("%" + e.Value + "%")
+			return "NOT EXISTS (SELECT 1 FROM unnest(" + col + ") t(v) WHERE v ILIKE " + p + ")", nil
 		case "=":
 			p := b.next("%" + e.Value + "%")
 			return "EXISTS (SELECT 1 FROM unnest(" + col + ") t(v) WHERE v ILIKE " + p + ")", nil
@@ -387,7 +411,9 @@ func (b *whereBuilder) buildLeaf(e Expr) (string, error) {
 		case "==":
 			return col + " = " + b.next(e.Value), nil
 		case "!=":
-			return col + " NOT ILIKE " + b.next("%"+e.Value+"%"), nil
+			// NOT ILIKE on NULL is NULL, which would also drop the assets that
+			// have no value for the field; they do not match, so keep them.
+			return "(" + col + " IS NULL OR " + col + " NOT ILIKE " + b.next("%"+e.Value+"%") + ")", nil
 		default:
 			return "", fmt.Errorf("string field %s does not support operator %s", f, e.Op)
 		}
@@ -468,8 +494,12 @@ func readToken(s string, pos int) (string, int) {
 		return val, i
 	}
 	i := pos
-	for i < len(s) && !unicode.IsSpace(rune(s[i])) && s[i] != '(' && s[i] != ')' {
-		i++
+	for i < len(s) {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if unicode.IsSpace(r) || r == '(' || r == ')' {
+			break
+		}
+		i += size
 	}
 	return s[pos:i], i
 }
@@ -505,13 +535,23 @@ func (s *AssetStore) CountDSL(dsl, typ string, taskID int64) (int, error) {
 // CountDSLForCompany is CountDSL narrowed to one company's assets (companyID > 0).
 // The company clause is ANDed outside the compiled DSL, so no DSL text can escape it.
 func (s *AssetStore) CountDSLForCompany(dsl, typ string, taskID, companyID int64) (int, error) {
-	node, err := ParseDSL(dsl)
+	where, args, err := dslFilter(dsl, typ, taskID, companyID)
 	if err != nil {
 		return 0, err
 	}
+	var n int
+	err = s.db.QueryRow("SELECT count(*) FROM assets WHERE "+where, args...).Scan(&n)
+	return n, err
+}
+
+func dslFilter(dsl, typ string, taskID, companyID int64) (string, []any, error) {
+	node, err := ParseDSL(dsl)
+	if err != nil {
+		return "", nil, err
+	}
 	where, args, err := buildDSLWhere(node)
 	if err != nil {
-		return 0, err
+		return "", nil, err
 	}
 	if typ != "" {
 		args = append(args, typ)
@@ -525,9 +565,7 @@ func (s *AssetStore) CountDSLForCompany(dsl, typ string, taskID, companyID int64
 		args = append(args, companyID)
 		where += fmt.Sprintf(" AND company_id = $%d", len(args))
 	}
-	var n int
-	err = s.db.QueryRow("SELECT count(*) FROM assets WHERE "+where, args...).Scan(&n)
-	return n, err
+	return where, args, nil
 }
 
 // QueryDSL executes a DSL query string against the asset store.
@@ -547,29 +585,17 @@ func (s *AssetStore) QueryDSLForCompany(dsl, typ string, taskID, companyID int64
 	if offset < 0 {
 		offset = 0
 	}
-	node, err := ParseDSL(dsl)
+	where, args, err := dslFilter(dsl, typ, taskID, companyID)
 	if err != nil {
 		return nil, err
-	}
-	where, args, err := buildDSLWhere(node)
-	if err != nil {
-		return nil, err
-	}
-	if typ != "" {
-		args = append(args, typ)
-		where += fmt.Sprintf(" AND type = $%d", len(args))
-	}
-	if taskID > 0 {
-		args = append(args, taskID)
-		where += fmt.Sprintf(" AND $%d = ANY(task_ids)", len(args))
-	}
-	if companyID > 0 {
-		args = append(args, companyID)
-		where += fmt.Sprintf(" AND company_id = $%d", len(args))
 	}
 	args = append(args, limit, offset)
 	q := assetSelectCols + " WHERE " + where +
 		fmt.Sprintf(" ORDER BY last_seen DESC, id DESC LIMIT $%d OFFSET $%d", len(args)-1, len(args))
+	return s.queryTaskAssets(taskID, q, args...)
+}
+
+func (s *AssetStore) queryTaskAssets(taskID int64, q string, args ...any) ([]*Asset, error) {
 	rows, err := s.db.Query(q, args...)
 	if err != nil {
 		return nil, err
@@ -623,19 +649,7 @@ func (s *AssetStore) QueryDSLInScope(dsl, typ string, taskID int64, limit, offse
 	args = append(args, limit, offset)
 	q := `WITH ` + scopeTargetCTE + ` ` + assetSelectCols + " WHERE " + where +
 		fmt.Sprintf(" ORDER BY last_seen DESC, id DESC LIMIT $%d OFFSET $%d", len(args)-1, len(args))
-	rows, err := s.db.Query(q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	assets, err := scanAssets(rows)
-	if err != nil {
-		return nil, err
-	}
-	if err := s.hydrateTaskAssetSources(taskID, assets); err != nil {
-		return nil, err
-	}
-	return assets, nil
+	return s.queryTaskAssets(taskID, q, args...)
 }
 
 // GetByIDsInScope is GetByIDs restricted to ids that BELONG to taskID's (and its
@@ -659,17 +673,5 @@ func (s *AssetStore) GetByIDsInScope(taskID int64, ids []int64) ([]*Asset, error
 	q := `WITH ` + scopeTargetCTE + ` ` + assetSelectCols +
 		" WHERE id IN (" + strings.Join(placeholders, ",") + ")" +
 		" AND id IN (SELECT id FROM target) ORDER BY last_seen DESC, id DESC"
-	rows, err := s.db.Query(q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	assets, err := scanAssets(rows)
-	if err != nil {
-		return nil, err
-	}
-	if err := s.hydrateTaskAssetSources(taskID, assets); err != nil {
-		return nil, err
-	}
-	return assets, nil
+	return s.queryTaskAssets(taskID, q, args...)
 }

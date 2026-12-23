@@ -58,9 +58,21 @@ ARTEX はセルフホスト型の LLM 駆動ペネトレーションテストプ
 ```bash
 git clone https://github.com/doracpphp/artex-offline.git
 cd artex-offline
-cp .env.example .env            # POSTGRES_PASSWORD とローカル LLM (ARTEX_LLM_*) を設定
-docker compose up -d --build    # このチェックアウトからビルドし、PostgreSQL を起動
+cp .env.example .env            # POSTGRES_PASSWORD、ARTEX_RUNNER_TOKEN (openssl rand -hex 32)、ローカル LLM (ARTEX_LLM_*) を設定
+docker compose build artex artex-runner
+docker compose --profile build-only build artex-worker artex-egress-proxy
+docker compose up -d            # PostgreSQL、パネル、runner を起動
 ```
+
+`artex-worker` と `artex-egress-proxy` は、runner がタスクごとに起動するイメージです。
+`docker compose up -d --build` だけではビルドされず、最初のタスクが
+`No such image: artex-egress-proxy:local` で失敗します。
+
+> **Windows / macOS の Docker Desktop** では、上の 2 つのビルドのあと、
+> `docker compose -f docker-compose.yml -f docker-compose.desktop.yml up -d` で起動してください。
+> 指定しないと、`artex` コンテナが分離の自己診断で起動に失敗し、再起動を繰り返します。
+> 既存の `./data` と `./keys` の移し方は、[README.md](README.md#docker-desktop-on-windows-and-macos)(英語)を
+> 参照してください。
 
 **http://localhost:8787** を開きます。初回アクセス時、`/setup` で起動時に表示される 1 回限りの
 セットアップトークンを求められます:
@@ -348,8 +360,10 @@ Docker Compose でチェックアウトからビルドします:
 ```bash
 git clone https://github.com/doracpphp/artex-offline.git
 cd artex-offline
-cp .env.example .env            # POSTGRES_PASSWORD とローカル LLM (ARTEX_LLM_*) を設定
-docker compose up -d --build
+cp .env.example .env            # POSTGRES_PASSWORD、ARTEX_RUNNER_TOKEN (openssl rand -hex 32)、ローカル LLM (ARTEX_LLM_*) を設定
+docker compose build artex artex-runner
+docker compose --profile build-only build artex-worker artex-egress-proxy
+docker compose up -d
 # → http://localhost:8787
 ```
 
@@ -413,8 +427,8 @@ PostgreSQL のスタックを動かします。イメージはまだ公開され
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/doracpphp/artex-offline/main/docker-compose.ghcr.yml
 curl -fsSLO https://raw.githubusercontent.com/doracpphp/artex-offline/main/.env.example
-cp .env.example .env            # POSTGRES_PASSWORD とローカル LLM (ARTEX_LLM_*) を設定
-docker compose -f docker-compose.ghcr.yml pull
+cp .env.example .env            # POSTGRES_PASSWORD、ARTEX_RUNNER_TOKEN (openssl rand -hex 32)、ローカル LLM (ARTEX_LLM_*) を設定
+docker compose -f docker-compose.ghcr.yml --profile build-only pull
 docker compose -f docker-compose.ghcr.yml up -d
 # → http://localhost:8787  (docker compose -f docker-compose.ghcr.yml logs artex | grep "Setup token")
 ```
@@ -422,7 +436,7 @@ docker compose -f docker-compose.ghcr.yml up -d
 git のチェックアウトなしでスタックを更新します:
 
 ```bash
-docker compose -f docker-compose.ghcr.yml pull
+docker compose -f docker-compose.ghcr.yml --profile build-only pull
 docker compose -f docker-compose.ghcr.yml up -d
 ```
 
@@ -568,7 +582,7 @@ go run ./cmd/artex-knowledge build -key signing.key -key-id artex-kb-1 \
 #   -embed-model nomic-embed-text -embed-endpoint http://127.0.0.1:11434
 #   -base previous-full.tar.gz -delta-out delta.tar.gz
 
-# オフライン側: 鍵を信頼させ(knowledge/keys.go に貼り付けるか、環境変数を設定)、インポートする
+# オフライン側: 鍵を信頼させ(offlinekb/keys.go に貼り付けるか、環境変数を設定)、インポートする
 #   ARTEX_KNOWLEDGE_PUBKEY=<keygen が出力した base64>  ARTEX_KNOWLEDGE_KEY_ID=artex-kb-1
 # パックを data/knowledge/inbox/ に置いてインポートする(UI はまだない):
 curl -X POST "http://127.0.0.1:8787/api/knowledge/import?path=inbox/pack.tar.gz" -H "Authorization: Bearer $TOKEN"
@@ -939,8 +953,9 @@ cd artex-offline
 ```bash
 cd artex-offline
 git pull
-docker compose build artex
-docker compose up -d artex
+docker compose build artex artex-runner
+docker compose --profile build-only build artex-worker artex-egress-proxy
+docker compose up -d
 docker image prune -f            # 任意
 ```
 
@@ -950,7 +965,7 @@ docker image prune -f            # 任意
 更新は次のとおりです:
 
 ```bash
-docker compose -f docker-compose.ghcr.yml pull
+docker compose -f docker-compose.ghcr.yml --profile build-only pull
 docker compose -f docker-compose.ghcr.yml up -d
 ```
 

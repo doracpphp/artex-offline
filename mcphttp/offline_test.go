@@ -44,16 +44,18 @@ func TestOfflineRefusesRemoteMCP(t *testing.T) {
 	}
 }
 
-// TestOfflineTransport: the offline transport ignores the environment proxy
-// and refuses a public address at dial time, while a local server is reached.
+// TestOfflineTransport: the transport ignores the environment proxy and, in
+// offline mode, refuses a public address at dial time while a local server is
+// reached (loopback needs the ARTEX_MCP_ALLOW_LOCAL opt-in, offline or not).
 func TestOfflineTransport(t *testing.T) {
 	t.Setenv(offline.Env, "1")
+	t.Setenv(AllowLocalTargetsEnv, "1")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) }))
 	defer srv.Close()
 
-	tr, ok := transport(false).(*http.Transport)
-	if !ok || tr.Proxy != nil || tr.DialContext == nil {
-		t.Fatalf("offline transport must dial itself without a proxy, got %#v", transport(false))
+	tr := mcpTransport(false)
+	if tr.Proxy != nil || tr.DialContext == nil {
+		t.Fatalf("offline transport must dial itself without a proxy, got %#v", tr)
 	}
 	c := &http.Client{Transport: tr}
 	resp, err := c.Get(srv.URL)
@@ -64,12 +66,11 @@ func TestOfflineTransport(t *testing.T) {
 	if _, err := tr.DialContext(context.Background(), "tcp", "203.0.113.40:443"); err == nil || !strings.Contains(err.Error(), "offline mode") {
 		t.Fatalf("a public address must be refused at dial time, got %v", err)
 	}
-	if it, ok := transport(true).(*http.Transport); !ok || it.TLSClientConfig == nil || !it.TLSClientConfig.InsecureSkipVerify {
-		t.Fatal("insecure must still skip TLS verification in offline mode")
+	if err := blockInternalDial("tcp", "203.0.113.40:443", nil); err == nil {
+		t.Fatal("offline mode on: a public address must be refused")
 	}
-
 	t.Setenv(offline.Env, "0")
-	if transport(false) != nil {
-		t.Fatal("offline off and secure: the default transport must be kept")
+	if err := blockInternalDial("tcp", "203.0.113.40:443", nil); err != nil {
+		t.Fatalf("offline mode off: %v", err)
 	}
 }

@@ -6,25 +6,19 @@ import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { cn, copyText } from "@/lib/utils";
 import { t } from "@/i18n";
-
-export function statusTone(status: number) {
-  if (status >= 500) return "text-red-500";
-  if (status >= 400) return "text-amber-500";
-  if (status >= 300) return "text-blue-500";
-  if (status >= 200) return "text-emerald-500";
-  return "text-muted-foreground";
-}
+import { httpStatusTone } from "@/lib/status";
+import { cn, copyText } from "@/lib/utils";
 
 function StartLine({ line }: { line: string }) {
-  const response = /^(HTTP\/\S+)(\s+)(\d{3})(.*)$/.exec(line);
+  // Recorded response heads are "HTTP <status>" without a version (traffic.go).
+  const response = /^(HTTP(?:\/\S+)?)(\s+)(\d{3})(.*)$/.exec(line);
   if (response) {
     return (
       <>
         <span className="text-muted-foreground">{response[1]}</span>
         {response[2]}
-        <span className={statusTone(Number(response[3]))}>{response[3]}</span>
+        <span className={httpStatusTone(Number(response[3]))}>{response[3]}</span>
         {response[4]}
       </>
     );
@@ -58,7 +52,7 @@ function HeaderLine({ line }: { line: string }) {
   );
 }
 
-function JsonBody({ body }: { body: string }) {
+export function JsonBody({ body }: { body: string }) {
   const parts: React.ReactNode[] = [];
   const tokens = /("(?:\\.|[^"\\])*")(\s*:)?|\b(true|false|null)\b|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g;
   let cursor = 0;
@@ -79,7 +73,7 @@ function JsonBody({ body }: { body: string }) {
   return parts;
 }
 
-function MarkupBody({ body }: { body: string }) {
+export function MarkupBody({ body }: { body: string }) {
   const parts: React.ReactNode[] = [];
   const tags = /<\/?[A-Za-z][^>]*>|<!--[\s\S]*?-->/g;
   let cursor = 0;
@@ -114,23 +108,33 @@ function HighlightedBody({ body, format }: { body: string; format: BodyFormat })
 
 export function HttpCodeBlock({ raw }: { raw: string }) {
   const [wrapLines, setWrapLines] = React.useState(true);
-  const [copied, setCopied] = React.useState(false);
+  const [copiedValue, setCopiedValue] = React.useState<string | null>(null);
+  const attempt = React.useRef(0);
+  const timer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const value = raw || t("(empty)");
+  const copied = copiedValue !== null && copiedValue === value;
   const lines = value.replaceAll("\r\n", "\n").split("\n");
   const separator = lines.indexOf("");
   const body = separator >= 0 ? lines.slice(separator + 1).join("\n") : "";
   const bodyFormat = detectBodyFormat(body);
 
   React.useEffect(() => {
-    if (!copied) return;
-    const timer = window.setTimeout(() => setCopied(false), 1500);
-    return () => window.clearTimeout(timer);
-  }, [copied]);
+    return () => {
+      attempt.current++;
+      if (timer.current) clearTimeout(timer.current);
+    };
+  }, []);
 
   const copyPacket = async () => {
-    const ok = await copyText(value);
+    const id = ++attempt.current;
+    const text = value;
+    const ok = await copyText(text);
+    // A slower clipboard write must not replace feedback from a newer click.
+    if (id !== attempt.current) return;
+    if (timer.current) clearTimeout(timer.current);
+    setCopiedValue(ok ? text : null);
     if (ok) {
-      setCopied(true);
+      timer.current = setTimeout(() => setCopiedValue(null), 1500);
       return;
     }
     toast.error(t("Copy failed; use Ctrl/Cmd+A then copy"));
@@ -144,8 +148,8 @@ export function HttpCodeBlock({ raw }: { raw: string }) {
   };
 
   return (
-    <div className="relative mx-3 my-4 overflow-hidden rounded-md border bg-background shadow-xs">
-      <div className="absolute top-2 right-2 flex items-center gap-0.5 rounded-md border bg-background/95 p-0.5 shadow-xs">
+    <div dir="ltr" className="relative mx-3 my-4 overflow-hidden rounded-md border bg-background shadow-xs">
+      <div className="absolute top-2 end-2 flex items-center gap-0.5 rounded-md border bg-background/95 p-0.5 shadow-xs">
         <Tooltip>
           <TooltipTrigger asChild>
             <Button
@@ -199,11 +203,11 @@ export function HttpCodeBlock({ raw }: { raw: string }) {
           <div
             key={`${index}-${line}`}
             data-line={index + 1}
-            className="grid min-w-0 grid-cols-[1.5rem_minmax(0,1fr)] leading-relaxed before:sticky before:left-0 before:self-stretch before:border-r before:bg-muted/20 before:px-1 before:text-right before:text-muted-foreground/60 before:content-[attr(data-line)]"
+            className="grid min-w-0 grid-cols-[1.5rem_minmax(0,1fr)] leading-relaxed before:sticky before:start-0 before:self-stretch before:border-e before:bg-muted/20 before:px-1 before:text-end before:text-muted-foreground/60 before:content-[attr(data-line)]"
           >
             <code
               className={cn(
-                "min-h-[1lh] min-w-0 pr-16 pl-1.5 [tab-size:4]",
+                "min-h-[1lh] min-w-0 pe-16 ps-1.5 [tab-size:4]",
                 wrapLines ? "break-words whitespace-pre-wrap" : "whitespace-pre",
               )}
             >

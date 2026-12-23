@@ -1,11 +1,11 @@
 "use client";
 
 import * as React from "react";
+
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 
-import { ChevronRight } from "lucide-react";
-import { api } from "@/lib/api";
+import { ChevronDown, ChevronRight } from "lucide-react";
 
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import {
@@ -29,6 +29,9 @@ import {
   useSidebar,
 } from "@/components/ui/sidebar";
 import { t } from "@/i18n";
+import { api } from "@/lib/api";
+import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
+import { setVisibleInterval } from "@/lib/polling";
 import { cn } from "@/lib/utils";
 import type {
   NavBadge,
@@ -37,7 +40,6 @@ import type {
   NavMainLinkItem,
   NavMainParentItem,
 } from "@/navigation/sidebar/sidebar-items";
-import { setVisibleInterval } from "@/lib/polling";
 
 interface NavMainProps {
   readonly items: readonly NavGroup[];
@@ -85,8 +87,40 @@ function hasSubItems(item: NavMainItem): item is NavMainParentItem {
   return Boolean(item.subItems?.length);
 }
 
+// Sidebar categories the user folded, by group id, kept across reloads.
+const CLOSED_GROUPS_KEY = "artex-sidebar-closed-groups";
+
+function useClosedGroups() {
+  const [closed, setClosed] = React.useState<ReadonlySet<number>>(() => new Set());
+  // Read after mount: the static export renders every group open, and reading
+  // storage during render would make hydration disagree with that markup.
+  React.useEffect(() => {
+    try {
+      const ids = JSON.parse(getLocalStorageValue(CLOSED_GROUPS_KEY) ?? "[]");
+      if (Array.isArray(ids)) setClosed(new Set(ids.filter((id): id is number => typeof id === "number")));
+    } catch {
+      // A malformed value just leaves every group open.
+    }
+  }, []);
+  const toggle = React.useCallback((id: number, open: boolean) => {
+    setClosed((prev) => {
+      const next = new Set(prev);
+      if (open) next.delete(id);
+      else next.add(id);
+      setLocalStorageValue(CLOSED_GROUPS_KEY, JSON.stringify([...next]));
+      return next;
+    });
+  }, []);
+  return { closed, toggle };
+}
+
 export function NavMain({ items }: NavMainProps) {
-  const rawPath = usePathname();
+  const { state, isMobile } = useSidebar();
+  // Collapsed to icons, the labels are hidden, so every group shows its icons.
+  const iconsOnly = state === "collapsed" && !isMobile;
+  const { closed, toggle } = useClosedGroups();
+  // Static exports append a trailing slash, while sidebar URLs omit it.
+  const rawPath = usePathname().replace(/\/+$/, "") || "/";
   // Route segments contain Chinese, so the pathname may be percent-encoded; decode it before comparing against nav urls so highlighting hits.
   const path = (() => {
     try {
@@ -114,13 +148,8 @@ export function NavMain({ items }: NavMainProps) {
 
   return (
     <>
-      {items.map((group) => (
-        <SidebarGroup key={group.id}>
-          {group.label && (
-            <SidebarGroupLabel className="group-data-[collapsible=icon]:pointer-events-none">
-              {group.label}
-            </SidebarGroupLabel>
-          )}
+      {items.map((group) => {
+        const menu = (
           <SidebarGroupContent>
             <SidebarMenu>
               {group.items.map((item) => (
@@ -134,8 +163,32 @@ export function NavMain({ items }: NavMainProps) {
               ))}
             </SidebarMenu>
           </SidebarGroupContent>
-        </SidebarGroup>
-      ))}
+        );
+        if (!group.label) {
+          return <SidebarGroup key={group.id}>{menu}</SidebarGroup>;
+        }
+        return (
+          <Collapsible
+            key={group.id}
+            open={iconsOnly || !closed.has(group.id)}
+            onOpenChange={(open) => toggle(group.id, open)}
+            className="group/category"
+          >
+            <SidebarGroup>
+              <SidebarGroupLabel
+                asChild
+                className="cursor-pointer hover:text-sidebar-foreground group-data-[collapsible=icon]:pointer-events-none"
+              >
+                <CollapsibleTrigger>
+                  {group.label}
+                  <ChevronDown className="ms-auto transition-transform duration-200 group-data-[state=closed]/category:-rotate-90" />
+                </CollapsibleTrigger>
+              </SidebarGroupLabel>
+              <CollapsibleContent>{menu}</CollapsibleContent>
+            </SidebarGroup>
+          </Collapsible>
+        );
+      })}
     </>
   );
 }
@@ -172,11 +225,16 @@ function InterceptPendingBadge() {
       try {
         const list = await api.interceptPending();
         if (live) setCount(list.length);
-      } catch { /* ignore */ }
+      } catch {
+        /* ignore */
+      }
     }
-    poll();
+    void poll();
     const stopPolling = setVisibleInterval(poll, 5000);
-    return () => { live = false; stopPolling(); };
+    return () => {
+      live = false;
+      stopPolling();
+    };
   }, []);
   if (count === 0) return null;
   return (
@@ -193,6 +251,7 @@ function NavLinkItem({ item, isActive, showIconFallback }: NavLinkItemProps) {
         <Link
           prefetch={false}
           href={item.url}
+          aria-current={isActive ? "page" : undefined}
           target={item.newTab ? "_blank" : undefined}
           rel={item.newTab ? "noreferrer" : undefined}
         >
@@ -270,7 +329,7 @@ function NavCollapsibleItem({ item, isActive, defaultOpen, isSubItemActive }: Na
           <SidebarMenuButton tooltip={item.title} isActive={isActive} disabled={item.disabled}>
             {Icon && <Icon />}
             <span>{item.title}</span>
-            <ChevronRight className="ml-auto transition-transform duration-200 group-data-[state=open]/collapsible:rotate-90" />
+            <ChevronRight className="ms-auto transition-transform duration-200 group-data-[state=open]/collapsible:rotate-90" />
           </SidebarMenuButton>
         </CollapsibleTrigger>
         <NavItemBadge badge={item.badge} />
@@ -290,6 +349,7 @@ function NavCollapsibleItem({ item, isActive, defaultOpen, isSubItemActive }: Na
                     <Link
                       prefetch={false}
                       href={subItem.url}
+                      aria-current={isSubItemActive(subItem.url) ? "page" : undefined}
                       target={subItem.newTab ? "_blank" : undefined}
                       rel={subItem.newTab ? "noreferrer" : undefined}
                     >

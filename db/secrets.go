@@ -14,7 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -83,7 +83,9 @@ var (
 	colMCPEnv      = secretColumn{"mcp_servers", "env", true, ""}
 	colCredPass    = secretColumn{"task_credentials", "password", false, ""}
 	colNotifConfig = secretColumn{"notification_channels", "config", true, ""}
-	colToolExec    = secretColumn{"tools", "exec", true, ""} // system=false rows: headers, proxy, body, code, command
+	// Inbound chat bridges: the config carries the bot token.
+	colChatBridgeConfig = secretColumn{"chat_bridges", "config", true, ""}
+	colToolExec         = secretColumn{"tools", "exec", true, ""} // system=false rows: headers, proxy, body, code, command
 	// Evidence head blocks carry the captured Cookie and Authorization headers.
 	colEvReqHead  = secretColumn{"traffic_evidence_snapshots", "req_head", false, ""}
 	colEvRespHead = secretColumn{"traffic_evidence_snapshots", "resp_head", false, ""}
@@ -96,12 +98,12 @@ var (
 	colHookSource      = secretColumn{"traffic_tamper_hooks", "source", false, ""}
 	colHookVerMatchers = secretColumn{"traffic_tamper_hook_versions", "matchers", true, ""}
 	colHookVerSource   = secretColumn{"traffic_tamper_hook_versions", "source", false, ""}
-	secretColumns      = append([]secretColumn{colLLMKey, colLLMProxy, colLLMHeaders, colMCPEnv, colCredPass, colNotifConfig, colToolExec, colEvReqHead, colEvRespHead, colRewriteMatchers, colRewriteActions, colHookMatchers, colHookSource, colHookVerMatchers, colHookVerSource}, secretSettingColumns()...)
+	secretColumns      = append([]secretColumn{colLLMKey, colLLMProxy, colLLMHeaders, colMCPEnv, colCredPass, colNotifConfig, colChatBridgeConfig, colToolExec, colEvReqHead, colEvRespHead, colRewriteMatchers, colRewriteActions, colHookMatchers, colHookSource, colHookVerMatchers, colHookVerSource, colProxyPoolAddress}, secretSettingColumns()...)
 )
 
 // secretSettingKeys are the settings stored encrypted, AAD "settings.<key>".
 // Every other setting stays in clear.
-var secretSettingKeys = []string{"brave_search_api_key", "tavily_search_api_key", "keenable_search_api_key", "web_search_proxy", "global_proxy"}
+var secretSettingKeys = []string{"dnslog_config", "brave_search_api_key", "tavily_search_api_key", "keenable_search_api_key", "web_search_proxy", "global_proxy", "proxy_check_url"}
 
 func secretSettingColumns() []secretColumn {
 	out := make([]secretColumn, 0, len(secretSettingKeys))
@@ -122,7 +124,13 @@ func secretSetting(key string) (secretColumn, bool) {
 	return secretColumn{}, false
 }
 
-type secretBox struct{ aead cipher.AEAD }
+// secretBox seals and opens secrets with one key, and carries the keys derived
+// from it, so a box can never be installed without them.
+type secretBox struct {
+	aead cipher.AEAD
+	// proxyPoolHashKey keys the proxy pool's address uniqueness hash.
+	proxyPoolHashKey []byte
+}
 
 var activeSecretBox atomic.Pointer[secretBox]
 
@@ -155,7 +163,7 @@ func newSecretBox(key []byte) (*secretBox, error) { // key: 32 bytes, see parseS
 		return nil, err
 	}
 	aead, err := cipher.NewGCM(block)
-	return &secretBox{aead}, err
+	return &secretBox{aead: aead, proxyPoolHashKey: deriveSubKey(key, proxyPoolHashDomain)}, err
 }
 
 func isEncrypted(v string) bool { return strings.HasPrefix(v, secretPrefix) }
@@ -292,26 +300,50 @@ func (d *DB) InitSecrets(keyDir string) error {
 			return err
 		}
 		// A key other than the one that sealed the data fails here, at startup.
-		for _, c := range secretColumns {
-			var v string
-			err := conn.QueryRowContext(ctx, `SELECT `+c.valueExpr()+` FROM `+c.table+` WHERE `+c.valueExpr()+` LIKE 'enc:v1:%'`+c.rowFilter()+` LIMIT 1`).Scan(&v)
-			if err == nil {
-				_, err = box.decrypt(c.aad(), v)
-			}
-			if err != nil && err != sql.ErrNoRows {
-				return fmt.Errorf("secret key check: %w", err)
-			}
+		if err := checkSecretKey(ctx, conn, box); err != nil {
+			return err
 		}
 		n, err := backfillSecrets(ctx, conn, box)
 		if err != nil {
 			return err
 		}
-		log.Printf("[secrets] at-rest encryption ready; backfill encrypted %d plaintext value(s)", n)
+		slog.Info("[secrets] at-rest encryption ready", "backfilled_plaintext_values", n)
 		activeSecretBox.Store(box)
 		sub := deriveSubKey(key, trafficTraceDomain)
 		trafficTraceKey.Store(&sub)
 		return nil
 	})
+}
+
+// checkSecretKey opens every sealed value once, so a key that cannot read any
+// row fails at startup. Checking only the first value per column is not enough:
+// an interrupted rotation can leave one column sealed under two keys, and the
+// sampled row may be the one the current key still opens.
+func checkSecretKey(ctx context.Context, conn *sql.Conn, box *secretBox) error {
+	for _, c := range secretColumns {
+		if err := checkSecretColumn(ctx, conn, box, c); err != nil {
+			return fmt.Errorf("secret key check: %w", err)
+		}
+	}
+	return nil
+}
+
+func checkSecretColumn(ctx context.Context, conn *sql.Conn, box *secretBox, c secretColumn) error {
+	rows, err := conn.QueryContext(ctx, `SELECT `+c.valueExpr()+` FROM `+c.table+` WHERE `+c.valueExpr()+` LIKE 'enc:v1:%'`+c.rowFilter())
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var v string
+		if err := rows.Scan(&v); err != nil {
+			return err
+		}
+		if _, err := box.decrypt(c.aad(), v); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
 }
 
 func loadSecretKey(ctx context.Context, conn *sql.Conn, keyDir string) ([]byte, error) {
@@ -324,6 +356,18 @@ func loadSecretKey(ctx context.Context, conn *sql.Conn, keyDir string) ([]byte, 
 	}
 	path := filepath.Join(keyDir, secretKeyFile)
 	if data, err := os.ReadFile(path); err == nil {
+		// A key file restored from a backup or copied by hand may still be
+		// group- or world-readable: tighten it to 0600 before using it.
+		// An owner-only file (0400 on a read-only mount, say) is already
+		// safe, and chmod would fail there with EROFS, so only change the
+		// mode when it actually exposes the key.
+		if fi, statErr := os.Stat(path); statErr != nil {
+			return nil, fmt.Errorf("stat secret key: %w", statErr)
+		} else if perm := fi.Mode().Perm(); perm&0o077 != 0 || perm&0o400 == 0 {
+			if err := os.Chmod(path, 0o600); err != nil {
+				return nil, fmt.Errorf("chmod secret key: %w", err)
+			}
+		}
 		k, err := parseSecretKey(string(data))
 		if err != nil {
 			return nil, fmt.Errorf("secret key %s %w", path, err)
@@ -350,6 +394,9 @@ func loadSecretKey(ctx context.Context, conn *sql.Conn, keyDir string) ([]byte, 
 	if err := os.MkdirAll(keyDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create secret key dir: %w", err)
 	}
+	if err := os.Chmod(keyDir, 0o700); err != nil {
+		return nil, fmt.Errorf("chmod secret key dir: %w", err)
+	}
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) // never overwrite a key
 	if err != nil {
 		return nil, fmt.Errorf("write secret key: %w", err)
@@ -362,7 +409,7 @@ func loadSecretKey(ctx context.Context, conn *sql.Conn, keyDir string) ([]byte, 
 		_ = os.Remove(path)
 		return nil, fmt.Errorf("write secret key: %w", err)
 	}
-	log.Printf("[secrets] new secret key written to %s", path)
+	slog.Info("[secrets] new secret key written", "path", path)
 	return key, nil
 }
 
@@ -418,4 +465,143 @@ func backfillSecrets(ctx context.Context, conn *sql.Conn, box *secretBox) (int, 
 		}
 	}
 	return total, nil
+}
+
+// ParseSecretKey parses a 32-byte base64- or hex-encoded secret key.
+func ParseSecretKey(s string) ([]byte, error) {
+	return parseSecretKey(s)
+}
+
+// RotateSecretKey decrypts every sealed secret across all secretColumns with
+// oldKey, re-encrypts them under newKey with fresh nonces, and optionally
+// increments auth.password_version to invalidate all existing JWT sessions, all
+// inside one atomic database transaction under the schema advisory lock.
+func (d *DB) RotateSecretKey(ctx context.Context, oldKey, newKey []byte, invalidateSessions bool) (rotated int, newPwdVersion int64, err error) {
+	oldBox, err := newSecretBox(oldKey)
+	if err != nil {
+		return 0, 0, fmt.Errorf("old secret key: %w", err)
+	}
+	newBox, err := newSecretBox(newKey)
+	if err != nil {
+		return 0, 0, fmt.Errorf("new secret key: %w", err)
+	}
+	// Held until the new box is published: a seal-under-active-key write in this
+	// process (proxy pool, creation-time task credentials) waits for it, so it
+	// never seals or hashes under the old key after the rotation commits
+	// (see proxyPoolTx and CreateTaskWithContext).
+	secretKeyMu.Lock()
+	defer secretKeyMu.Unlock()
+	err = withSchemaMigrationLock(ctx, d.DB, func(conn *sql.Conn) error {
+		tx, err := conn.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback() //nolint:errcheck
+
+		// Hold off proxy pool writers from before the addresses are sealed
+		// again until commit: the uniqueness hashes are rehashed below, and a
+		// write in between would be sealed or hashed under the old key.
+		if _, err := tx.ExecContext(ctx, `LOCK TABLE proxy_pool IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+			return fmt.Errorf("lock proxy_pool: %w", err)
+		}
+		// Wait for pending task creations before scanning their encrypted
+		// credentials. A plain SELECT would skip uncommitted inserts.
+		if _, err := tx.ExecContext(ctx, `LOCK TABLE task_credentials IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+			return fmt.Errorf("lock task_credentials: %w", err)
+		}
+
+		for _, c := range secretColumns {
+			type rowUpdate struct {
+				id       any
+				oldRaw   string
+				newValue string
+			}
+			var updates []rowUpdate
+			rows, err := tx.QueryContext(ctx, `SELECT `+c.idCol()+`, `+c.col+`::text FROM `+c.table+` WHERE `+c.col+` IS NOT NULL`+c.rowFilter())
+			if err != nil {
+				return fmt.Errorf("scan %s: %w", c.aad(), err)
+			}
+			for rows.Next() {
+				var id any
+				var raw string
+				if err := rows.Scan(&id, &raw); err != nil {
+					rows.Close()
+					return fmt.Errorf("scan %s: %w", c.aad(), err)
+				}
+				var plain string
+				if isSealed(c, raw) {
+					plain, err = oldBox.open(c, raw)
+					if err != nil {
+						rows.Close()
+						return fmt.Errorf("decrypt %s id=%v with old key: %w", c.aad(), id, err)
+					}
+				} else {
+					plain = raw
+				}
+				resealed, err := newBox.seal(c, plain)
+				if err != nil {
+					rows.Close()
+					return fmt.Errorf("re-encrypt %s id=%v with new key: %w", c.aad(), id, err)
+				}
+				if isSealed(c, resealed) {
+					updates = append(updates, rowUpdate{id: id, oldRaw: raw, newValue: resealed})
+				}
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return fmt.Errorf("iterate %s: %w", c.aad(), err)
+			}
+			rows.Close()
+
+			cast := ""
+			if c.json {
+				cast = "::jsonb"
+			}
+			for _, u := range updates {
+				res, err := tx.ExecContext(ctx, `UPDATE `+c.table+` SET `+c.col+`=$1`+cast+` WHERE `+c.idCol()+`=$2 AND `+c.col+`::text=$3`, u.newValue, u.id, u.oldRaw)
+				if err != nil {
+					return fmt.Errorf("update %s id=%v: %w", c.aad(), u.id, err)
+				}
+				if n, _ := res.RowsAffected(); n > 0 {
+					rotated++
+				}
+			}
+		}
+
+		// The proxy pool's uniqueness hashes are keyed too: recompute them
+		// under the new key in the same transaction.
+		if err := rehashProxyPool(ctx, tx, newBox); err != nil {
+			return err
+		}
+
+		if invalidateSessions {
+			var rawVer string
+			var cur int64
+			err := tx.QueryRowContext(ctx, `SELECT value FROM settings WHERE key='auth.password_version'`).Scan(&rawVer)
+			if err != nil && err != sql.ErrNoRows {
+				return fmt.Errorf("read auth.password_version: %w", err)
+			}
+			if err == nil {
+				_, _ = fmt.Sscan(strings.TrimSpace(rawVer), &cur)
+			}
+			newPwdVersion = cur + 1
+			if _, err := tx.ExecContext(ctx, `INSERT INTO settings(key, value) VALUES ('auth.password_version', $1) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value`, fmt.Sprintf("%d", newPwdVersion)); err != nil {
+				return fmt.Errorf("bump auth.password_version: %w", err)
+			}
+			// The version bump already rejects every token; this also marks
+			// the session rows revoked, so they read as signed out.
+			if _, err := tx.ExecContext(ctx, `UPDATE user_sessions SET revoked_at=now() WHERE revoked_at IS NULL`); err != nil {
+				return fmt.Errorf("revoke sessions: %w", err)
+			}
+		}
+
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		activeSecretBox.Store(newBox)
+		sub := deriveSubKey(newKey, trafficTraceDomain)
+		trafficTraceKey.Store(&sub)
+		return nil
+	})
+	return rotated, newPwdVersion, err
 }

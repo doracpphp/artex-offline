@@ -6,7 +6,7 @@ import (
 	"sort"
 	"testing"
 
-	"github.com/doracpphp/artex-offline/knowledge"
+	"github.com/doracpphp/artex-offline/offlinekb"
 )
 
 // The builder packs data, not a checkout: hidden entries (.git) are skipped,
@@ -89,7 +89,7 @@ func TestBuildWritesDeltaAgainstBase(t *testing.T) {
 		"-docs", docs("d2", map[string]string{"keep.md": "keep", "change.md": "new", "add.md": "add"}))); err != nil {
 		t.Fatal(err)
 	}
-	m, err := knowledge.PackManifest(d2)
+	m, err := offlinekb.PackManifest(d2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,7 +102,7 @@ func TestBuildWritesDeltaAgainstBase(t *testing.T) {
 		len(m.Deletions) != 1 || m.Deletions[0] != "docs/drop.md" {
 		t.Fatalf("delta: base %q files %v deletions %v", m.BaseVersion, files, m.Deletions)
 	}
-	if full, err := knowledge.PackManifest(v2); err != nil || full.BaseVersion != "" || len(full.Files) != 3 {
+	if full, err := offlinekb.PackManifest(v2); err != nil || full.BaseVersion != "" || len(full.Files) != 3 {
 		t.Fatalf("full v2: %+v %v", full, err)
 	}
 	if err := build(append(common, "-version", "3", "-out", filepath.Join(dir, "v3.tar.gz"), "-delta-out", filepath.Join(dir, "x"),
@@ -135,7 +135,7 @@ func TestBuildPacksAttack(t *testing.T) {
 		"-version", "1", "-out", out, "-attack", ad, "-attack-version", "v16.1"}); err != nil {
 		t.Fatal(err)
 	}
-	m, err := knowledge.PackManifest(out)
+	m, err := offlinekb.PackManifest(out)
 	if err != nil {
 		t.Fatal(err)
 	}

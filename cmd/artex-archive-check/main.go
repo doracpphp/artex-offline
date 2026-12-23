@@ -6,7 +6,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"github.com/doracpphp/artex-offline/internal/clihelp"
 	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"time"
@@ -47,7 +49,7 @@ func check() error {
 		cleanup, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		if err := s.Delete(cleanup, uri); err != nil {
-			log.Printf("test object cleanup failed for %s: %v", uri, err)
+			slog.Warn("test object cleanup failed", "uri", uri, "err", err)
 		}
 	}()
 	if err := s.Upload(ctx, uri, file, checksum); err != nil {
@@ -59,6 +61,6 @@ func check() error {
 	if err := s.Delete(ctx, uri); err != nil {
 		return err
 	}
-	fmt.Println("S3 upload, full SHA-256 verification, download and delete passed")
+	fmt.Println(clihelp.T("S3 upload, full SHA-256 verification, download and delete passed", "Unggahan S3, verifikasi SHA-256 lengkap, pengunduhan, dan penghapusan berhasil"))
 	return nil
 }

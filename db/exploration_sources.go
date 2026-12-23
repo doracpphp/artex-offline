@@ -1,7 +1,9 @@
 package db
 
 import (
+	"context"
 	"database/sql"
+	"maps"
 	"sort"
 )
 
@@ -18,7 +20,11 @@ type DirectSourceStore struct {
 // a source task is deleted, and inherited context must not retain stale rows.
 // Sources of a source are never expanded.
 func (s *ExplorationStore) DirectSourceStores() ([]DirectSourceStore, error) {
-	rows, err := s.db.Query(`
+	return s.DirectSourceStoresContext(context.Background())
+}
+
+func (s *ExplorationStore) DirectSourceStoresContext(ctx context.Context) ([]DirectSourceStore, error) {
+	rows, err := s.db.QueryContext(ctx, `
 SELECT source.id, source.exploration_id, source.description, source.goal, source.status
 FROM tasks owner
 JOIN task_relations relation ON relation.task_id=owner.id
@@ -159,16 +165,20 @@ func (s *ExplorationStore) ListByKindPageWithSources(kind string, before int64, 
 // one of its direct sources. Inherited nodes are tagged so tool callers can keep
 // them read-only and show their provenance.
 func (s *ExplorationStore) GetNodeWithSources(id int64) (*Node, error) {
-	node, err := s.GetNode(id)
+	return s.GetNodeWithSourcesContext(context.Background(), id)
+}
+
+func (s *ExplorationStore) GetNodeWithSourcesContext(ctx context.Context, id int64) (*Node, error) {
+	node, err := s.GetNodeContext(ctx, id)
 	if err != nil || node != nil {
 		return node, err
 	}
-	sources, err := s.DirectSourceStores()
+	sources, err := s.DirectSourceStoresContext(ctx)
 	if err != nil {
 		return nil, err
 	}
 	for _, source := range sources {
-		node, err = source.Store.GetNode(id)
+		node, err = source.Store.GetNodeContext(ctx, id)
 		if err != nil {
 			return nil, err
 		}
@@ -198,9 +208,7 @@ func (s *ExplorationStore) FindingIntentsWithSources() (map[int64]int64, error) 
 		if err != nil {
 			return nil, err
 		}
-		for findingID, intentID := range items {
-			out[findingID] = intentID
-		}
+		maps.Copy(out, items)
 	}
 	return out, nil
 }
@@ -287,23 +295,38 @@ func (s *ExplorationStore) ActivityDetailWithSources(id int64) (string, error) {
 // by get_worker_trace. A node id resolves to at most one exploration because
 // exploration node ids are global.
 func (s *ExplorationStore) ActivityTraceSearchWithSources(nodeID int64, q string, limit int) ([]Activity, error) {
-	acts, err := s.ActivityTraceSearch(&nodeID, q, limit)
+	return s.ActivityTraceSearchWithSourcesContext(context.Background(), nodeID, q, limit)
+}
+
+// ActivityTraceSearchWithSourcesContext is ActivityTraceSearchWithSources with a
+// caller-controlled context deadline.
+func (s *ExplorationStore) ActivityTraceSearchWithSourcesContext(ctx context.Context, nodeID int64, q string, limit int) ([]Activity, error) {
+	acts, err := s.activityTraceSearch(ctx, &nodeID, q, limit, true)
 	if err != nil || len(acts) > 0 {
 		return acts, err
 	}
-	sources, err := s.DirectSourceStores()
+	// If the intent exists in this exploration, there is nothing to inherit for
+	// this node id; avoid querying every direct source for a local node.
+	localNode, nodeErr := s.GetNodeContext(ctx, nodeID)
+	if nodeErr != nil {
+		return nil, nodeErr
+	}
+	if localNode != nil {
+		return acts, nil
+	}
+	sources, err := s.DirectSourceStoresContext(ctx)
 	if err != nil {
 		return nil, err
 	}
 	for _, source := range sources {
-		node, nodeErr := source.Store.GetNode(nodeID)
+		node, nodeErr := source.Store.GetNodeContext(ctx, nodeID)
 		if nodeErr != nil {
 			return nil, nodeErr
 		}
 		if node == nil || node.Kind != KindIntent {
 			continue
 		}
-		acts, err = source.Store.ActivityTraceSearchForTerminalIntent(nodeID, q, limit)
+		acts, err = source.Store.activityTraceSearchForTerminalIntent(ctx, nodeID, q, limit, true)
 		if err != nil {
 			return nil, err
 		}
@@ -318,19 +341,25 @@ func (s *ExplorationStore) ActivityTraceSearchWithSources(nodeID int64, q string
 // direct source. The local owner is excluded only from the current exploration;
 // inherited traces are immutable historical context.
 func (s *ExplorationStore) ActivityTraceSearchAllWithSources(excludeNodeID int64, q string, limit int) ([]Activity, error) {
+	return s.ActivityTraceSearchAllWithSourcesContext(context.Background(), excludeNodeID, q, limit, true)
+}
+
+// ActivityTraceSearchAllWithSourcesContext is ActivityTraceSearchAllWithSources
+// with a caller-controlled context deadline and summary-only option.
+func (s *ExplorationStore) ActivityTraceSearchAllWithSourcesContext(ctx context.Context, excludeNodeID int64, q string, limit int, includeDetail bool) ([]Activity, error) {
 	if limit <= 0 {
 		limit = 100
 	}
-	out, err := s.ActivityTraceSearchExcluding(excludeNodeID, q, limit)
+	out, err := s.ActivityTraceSearchExcludingContext(ctx, excludeNodeID, q, limit, includeDetail)
 	if err != nil {
 		return nil, err
 	}
-	sources, err := s.DirectSourceStores()
+	sources, err := s.DirectSourceStoresContext(ctx)
 	if err != nil {
 		return nil, err
 	}
 	for _, source := range sources {
-		acts, err := source.Store.ActivityTraceSearchTerminalIntents(q, limit)
+		acts, err := source.Store.ActivityTraceSearchTerminalIntentsContext(ctx, q, limit, includeDetail)
 		if err != nil {
 			return nil, err
 		}

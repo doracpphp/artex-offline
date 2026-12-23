@@ -3,6 +3,7 @@ package notify
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"strings"
 )
 
@@ -27,10 +28,11 @@ const MaskedPrefix = "__masked__"
 // The last 6 characters are not enough to reconstruct the credential, but enough
 // for the person who configured it to recognize "that's my group".
 func MaskedValue(secret string) string {
-	if len(secret) <= 6 {
+	runes := []rune(secret)
+	if len(runes) <= 6 {
 		return MaskedPrefix
 	}
-	return MaskedPrefix + ":…" + secret[len(secret)-6:]
+	return MaskedPrefix + ":…" + string(runes[len(runes)-6:])
 }
 
 // IsMasked reports whether a value is a masked value (i.e. echoed by the API and
@@ -275,9 +277,7 @@ func isBlankConfigValue(v any) bool {
 // provided" from "provided empty", but the UI does not use that distinction).
 func MergeConfig(stored, incoming map[string]any) map[string]any {
 	out := make(map[string]any, len(stored)+len(incoming))
-	for k, v := range stored {
-		out[k] = v
-	}
+	maps.Copy(out, stored)
 	for k, v := range incoming {
 		if s, ok := v.(string); ok {
 			if IsMasked(s) {

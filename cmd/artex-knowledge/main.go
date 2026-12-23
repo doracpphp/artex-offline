@@ -7,7 +7,7 @@
 //
 //	artex-knowledge keygen [-out key]
 //	    Generate an ed25519 signing key. Writes <out>.key (private, base64) and
-//	    prints the base64 public key to paste into knowledge/keys.go (embeddedKeys)
+//	    prints the base64 public key to paste into offlinekb/keys.go (embeddedKeys)
 //	    or to set as ARTEX_KNOWLEDGE_PUBKEY on the offline side.
 //
 //	artex-knowledge build -key key.key -key-id artex-knowledge-1 \
@@ -36,7 +36,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/doracpphp/artex-offline/knowledge"
+	"github.com/doracpphp/artex-offline/offlinekb"
 )
 
 func main() {
@@ -80,7 +80,7 @@ func keygen(args []string) error {
 	out := fs.String("out", "artex-knowledge", "output base name; writes <out>.key (private)")
 	fs.Parse(args)
 
-	pub, priv, err := knowledge.GenerateKey()
+	pub, priv, err := offlinekb.GenerateKey()
 	if err != nil {
 		return err
 	}
@@ -94,7 +94,7 @@ func keygen(args []string) error {
 	fmt.Printf("private key written to %s (keep it secret, 0600)\n", keyFile)
 	fmt.Printf("public key (base64): %s\n", base64.StdEncoding.EncodeToString(pub))
 	fmt.Printf("\nTrust it on the offline side by either:\n")
-	fmt.Printf("  - adding it to embeddedKeys in knowledge/keys.go, keyed by your -key-id, or\n")
+	fmt.Printf("  - adding it to embeddedKeys in offlinekb/keys.go, keyed by your -key-id, or\n")
 	fmt.Printf("  - setting ARTEX_KNOWLEDGE_PUBKEY to the base64 above (and ARTEX_KNOWLEDGE_KEY_ID to the key id)\n")
 	return nil
 }
@@ -132,11 +132,11 @@ func build(args []string) error {
 	if err != nil {
 		return err
 	}
-	in := knowledge.PackInput{
+	in := offlinekb.PackInput{
 		PackID: *packID, Version: *version, KeyID: *keyID,
 		Files: map[string]string{},
 	}
-	add := func(prefix, dir string, pred func(string) bool, src knowledge.Source) error {
+	add := func(prefix, dir string, pred func(string) bool, src offlinekb.Source) error {
 		if dir == "" {
 			return nil
 		}
@@ -152,22 +152,22 @@ func build(args []string) error {
 	}
 	// ExploitDB: only the index and the exploit files it points at (exploits/...),
 	// not the mirror's scripts, shellcodes or git metadata.
-	if err := add("exploitdb", *exploitdb, exploitDBFile, knowledge.Source{Name: "exploitdb", License: "GPL-2.0 (mixed)"}); err != nil {
+	if err := add("exploitdb", *exploitdb, exploitDBFile, offlinekb.Source{Name: "exploitdb", License: "GPL-2.0 (mixed)"}); err != nil {
 		return err
 	}
-	if err := add("nvd", *nvd, hasExt(".json"), knowledge.Source{Name: "nvd", Version: "NVD 2.0", License: "NVD terms of use"}); err != nil {
+	if err := add("nvd", *nvd, hasExt(".json"), offlinekb.Source{Name: "nvd", Version: "NVD 2.0", License: "NVD terms of use"}); err != nil {
 		return err
 	}
-	if err := add("docs", *docs, hasExt(".md", ".markdown", ".txt", ".rst", ".adoc"), knowledge.Source{Name: "docs"}); err != nil {
+	if err := add("docs", *docs, hasExt(".md", ".markdown", ".txt", ".rst", ".adoc"), offlinekb.Source{Name: "docs"}); err != nil {
 		return err
 	}
 	if *templates != "" && *templatesVersion == "" {
 		fmt.Println("  note: -templates-version is not set; the importer will warn that the templates version is unknown")
 	}
-	if err := add("attack", *attack, hasExt(".json"), knowledge.Source{Name: "mitre-attack", Version: *attackVersion, License: "Apache-2.0 / MITRE ATT&CK terms"}); err != nil {
+	if err := add("attack", *attack, hasExt(".json"), offlinekb.Source{Name: "mitre-attack", Version: *attackVersion, License: "Apache-2.0 / MITRE ATT&CK terms"}); err != nil {
 		return err
 	}
-	if err := add("templates", *templates, hasExt(".yaml", ".yml"), knowledge.Source{Name: "nuclei-templates", Version: *templatesVersion, License: "MIT"}); err != nil {
+	if err := add("templates", *templates, hasExt(".yaml", ".yml"), offlinekb.Source{Name: "nuclei-templates", Version: *templatesVersion, License: "MIT"}); err != nil {
 		return err
 	}
 	if len(in.Files) == 0 {
@@ -176,7 +176,7 @@ func build(args []string) error {
 
 	// The previous full pack, when given, must be ours: the delta and the reused
 	// vectors are only as good as the base they are computed against.
-	var baseManifest *knowledge.Manifest
+	var baseManifest *offlinekb.Manifest
 	if *base != "" {
 		if baseManifest, err = loadOwnPack(*base, priv); err != nil {
 			return err
@@ -186,9 +186,9 @@ func build(args []string) error {
 	// Precomputed vectors: one file for the full pack, and the new vectors only
 	// for the delta.
 	var vecPath, fullVec, deltaVec string
-	var fullSet, deltaSet knowledge.EmbeddingSet
+	var fullSet, deltaSet offlinekb.EmbeddingSet
 	if *embedModel != "" {
-		emb, err := knowledge.NewEmbedder(knowledge.EmbedConfig{Provider: *embedProvider, Model: *embedModel, Endpoint: *embedEndpoint})
+		emb, err := offlinekb.NewEmbedder(offlinekb.EmbedConfig{Provider: *embedProvider, Model: *embedModel, Endpoint: *embedEndpoint})
 		if err != nil {
 			return fmt.Errorf("embedding model: %w", err)
 		}
@@ -202,7 +202,7 @@ func build(args []string) error {
 			deltaVec = filepath.Join(tmp, "delta.akv")
 		}
 		fmt.Printf("embedding chunks with %s (chunk size %d)...\n", *embedModel, *chunkBytes)
-		fullSet, deltaSet, err = knowledge.BuildEmbeddings(context.Background(), knowledge.EmbedBuild{
+		fullSet, deltaSet, err = offlinekb.BuildEmbeddings(context.Background(), offlinekb.EmbedBuild{
 			Files: in.Files, ChunkBytes: *chunkBytes, Embedder: emb, Digest: *embedDigest,
 			BasePack: *base, FullOut: fullVec, DeltaOut: deltaVec,
 			Progress: func(done int) { fmt.Printf("\r  %d vectors", done) },
@@ -211,7 +211,7 @@ func build(args []string) error {
 		if err != nil {
 			return err
 		}
-		vecPath = knowledge.EmbeddingFileName(*embedModel, *version)
+		vecPath = offlinekb.EmbeddingFileName(*embedModel, *version)
 		fmt.Printf("  vectors   %5d (dimension %d)\n", fullSet.Count, fullSet.Dimension)
 	}
 
@@ -220,7 +220,7 @@ func build(args []string) error {
 	if fullSet.Count > 0 {
 		fullSet.Path = vecPath
 		full.Files[vecPath] = fullVec
-		full.Embeddings = []knowledge.EmbeddingSet{fullSet}
+		full.Embeddings = []offlinekb.EmbeddingSet{fullSet}
 	}
 	if err := writePack(*out, full, priv); err != nil {
 		return err
@@ -232,9 +232,9 @@ func build(args []string) error {
 		if deltaSet.Count > 0 {
 			deltaSet.Path = vecPath
 			din.Files[vecPath] = deltaVec
-			din.Embeddings = []knowledge.EmbeddingSet{deltaSet}
+			din.Embeddings = []offlinekb.EmbeddingSet{deltaSet}
 		}
-		delta, err := knowledge.DeltaInput(din, baseManifest)
+		delta, err := offlinekb.DeltaInput(din, baseManifest)
 		if err != nil {
 			return fmt.Errorf("delta against %s: %w", *base, err)
 		}
@@ -249,13 +249,13 @@ func build(args []string) error {
 
 // loadOwnPack reads a previous pack's manifest and checks it was signed by the
 // key we sign with.
-func loadOwnPack(path string, priv ed25519.PrivateKey) (*knowledge.Manifest, error) {
-	m, err := knowledge.PackManifest(path)
+func loadOwnPack(path string, priv ed25519.PrivateKey) (*offlinekb.Manifest, error) {
+	m, err := offlinekb.PackManifest(path)
 	if err != nil {
 		return nil, fmt.Errorf("base pack %s: %w", path, err)
 	}
 	pub := priv.Public().(ed25519.PublicKey)
-	if _, err := knowledge.VerifyPackFile(path, map[string]ed25519.PublicKey{m.KeyID: pub}); err != nil {
+	if _, err := offlinekb.VerifyPackFile(path, map[string]ed25519.PublicKey{m.KeyID: pub}); err != nil {
 		return nil, fmt.Errorf("base pack %s is not signed by this key: %w", path, err)
 	}
 	if m.BaseVersion != "" {
@@ -264,9 +264,9 @@ func loadOwnPack(path string, priv ed25519.PrivateKey) (*knowledge.Manifest, err
 	return m, nil
 }
 
-func writePack(path string, in knowledge.PackInput, priv ed25519.PrivateKey) error {
+func writePack(path string, in offlinekb.PackInput, priv ed25519.PrivateKey) error {
 	fmt.Printf("building %s %s (%d files)...\n", in.PackID, in.Version, len(in.Files))
-	if err := knowledge.BuildPackFile(path, in, priv); err != nil {
+	if err := offlinekb.BuildPackFile(path, in, priv); err != nil {
 		return err
 	}
 	fi, _ := os.Stat(path)
@@ -314,7 +314,7 @@ func collect(files map[string]string, prefix, dir string, pred func(string) bool
 			return nil
 		}
 		packPath := prefix + "/" + rel
-		if _, err := knowledge.SafePath(packPath); err != nil {
+		if _, err := offlinekb.SafePath(packPath); err != nil {
 			return fmt.Errorf("file %q maps to unsafe pack path: %w", path, err)
 		}
 		files[packPath] = path

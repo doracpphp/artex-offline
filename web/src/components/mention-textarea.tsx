@@ -8,6 +8,7 @@ import { Badge } from "@/components/ui/badge";
 import { InputGroupTextarea } from "@/components/ui/input-group";
 import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover";
 import { Textarea } from "@/components/ui/textarea";
+import { t } from "@/i18n";
 import { api } from "@/lib/api";
 import {
   activeMention,
@@ -17,7 +18,6 @@ import {
   mentionToken,
   selectedMentions,
 } from "@/lib/chat-mentions";
-import { t } from "@/i18n";
 import { cn } from "@/lib/utils";
 
 type Props = Omit<React.ComponentProps<"textarea">, "value" | "onChange" | "ref"> & {
@@ -261,7 +261,7 @@ export function MentionTextarea({ value, onValueChange, onKeyDown, className, in
                 role="option"
                 aria-selected={activeIndex === index}
                 className={cn(
-                  "flex w-full items-center gap-2 rounded-md px-2 py-2 text-left text-sm hover:bg-accent",
+                  "flex w-full items-center gap-2 rounded-md px-2 py-2 text-start text-sm hover:bg-accent",
                   activeIndex === index && "bg-accent",
                 )}
                 onMouseDown={(event) => event.preventDefault()}
@@ -269,7 +269,7 @@ export function MentionTextarea({ value, onValueChange, onKeyDown, className, in
               >
                 <AtSignIcon className="size-4 text-muted-foreground" />
                 <span>{kind.label}</span>
-                <ChevronRightIcon className="ml-auto size-4 text-muted-foreground" />
+                <ChevronRightIcon className="ms-auto size-4 text-muted-foreground" />
               </button>
             ))}
             {!categories.length && loading && (
@@ -296,7 +296,7 @@ export function MentionTextarea({ value, onValueChange, onKeyDown, className, in
                 role="option"
                 aria-selected={activeIndex === index}
                 className={cn(
-                  "flex w-full flex-col gap-0.5 rounded-md px-2 py-2 text-left hover:bg-accent",
+                  "flex w-full flex-col gap-0.5 rounded-md px-2 py-2 text-start hover:bg-accent",
                   activeIndex === index && "bg-accent",
                 )}
                 onMouseDown={(event) => event.preventDefault()}
@@ -305,7 +305,7 @@ export function MentionTextarea({ value, onValueChange, onKeyDown, className, in
                 <span className="flex w-full items-center gap-2">
                   <Badge variant="outline">{mentionKinds.find((kind) => kind.kind === item.kind)?.label}</Badge>
                   <span className="truncate text-sm">{item.label}</span>
-                  <span className="ml-auto shrink-0 text-muted-foreground text-xs">#{item.id}</span>
+                  <span className="ms-auto shrink-0 text-muted-foreground text-xs">#{item.id}</span>
                 </span>
                 <span className="w-full truncate text-muted-foreground text-xs">{item.description}</span>
               </button>
@@ -321,7 +321,12 @@ export function MentionTextarea({ value, onValueChange, onKeyDown, className, in
                     : t("Showing {count}, scroll down for more", { count: items.length })}
                 </button>
               )}
-              {!loadingMore && !nextCursor && !loading && !error && items.length > 0 && t("All {count} shown", { count: items.length })}
+              {!loadingMore &&
+                !nextCursor &&
+                !loading &&
+                !error &&
+                items.length > 0 &&
+                t("All {count} shown", { count: items.length })}
               {!loadingMore &&
                 !nextCursor &&
                 (loading || !!error || items.length === 0) &&

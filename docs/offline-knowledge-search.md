@@ -134,7 +134,7 @@ CWE names (the CWE dictionary) are not shipped yet: `lookup_cve` returns CWE ids
 - **Safe extraction**: Accept regular files and directories only. Reject symbolic links,
   hard links, device files, absolute paths and `..` components. Cap the total extracted size
   and file count (decompression bombs) and check free disk space before starting.
-- **Staging and activation** (`knowledge/import.go`): imports are serialized (a second one
+- **Staging and activation** (`offlinekb/import.go`): imports are serialized (a second one
   gets `409`). Each import extracts into a fresh staging directory, indexes into an
   uncommitted transaction, renames the staging directory to a new versioned name
   (`data/knowledge/packs/<pack-id>/<version>-<manifest-hash>-<n>/`) that nothing references
@@ -156,7 +156,7 @@ CWE names (the CWE dictionary) are not shipped yet: `lookup_cve` returns CWE ids
 - **Rollback protection**: A validly signed old pack is still stale, and may be known-bad.
   Refuse a pack whose version is lower than the active pack with the same id unless the
   operator explicitly confirms the downgrade.
-- **Delta packs** (`knowledge/delta.go`): a delta carries `base_version`, the added and
+- **Delta packs** (`offlinekb/delta.go`): a delta carries `base_version`, the added and
   changed files and a deletion list, and applies only on top of the active pack of the same
   id at exactly that version (anything else is refused, as is a deletion of a file the base
   does not have). The importer builds the new version's directory from the base directory
@@ -232,7 +232,7 @@ join from a technique to the documents tagged with it.
 - **Vector**: pgvector (HNSW, cosine distance). The embedding model is configured with
   environment variables, not an LLM profile: `ARTEX_KNOWLEDGE_EMBED_PROVIDER` (`ollama` for
   `/api/embed`, or `openai` for `/v1/embeddings`), `ARTEX_KNOWLEDGE_EMBED_MODEL` (e.g.
-  `nomic-embed-text`, `bge-m3`) and `ARTEX_KNOWLEDGE_EMBED_ENDPOINT` (`knowledge/embed.go`).
+  `nomic-embed-text`, `bge-m3`) and `ARTEX_KNOWLEDGE_EMBED_ENDPOINT` (`offlinekb/embed.go`).
   It is a *separate* endpoint from the chat LLM: a chat-only local gateway (e.g. Strata,
   which serves chat/completions and Anthropic messages but no embeddings) cannot provide the
   vectors, so a deployment that uses such a gateway for the LLM runs a dedicated local
@@ -248,7 +248,7 @@ join from a technique to the documents tagged with it.
   in the background after import (and at startup, resuming where it stopped), 64 chunks per
   request, one worker at a time but without rate limiting; lexical search answers in the
   meantime. Each search also needs one query embedding, bounded at 15 seconds before search
-  falls back to lexical. Two things keep this cost down (`knowledge/embedfile.go`):
+  falls back to lexical. Two things keep this cost down (`offlinekb/embedfile.go`):
   - **Precomputed vectors in the pack**: `build -embed-model … -embed-endpoint …` embeds the
     chunks online and ships them under `embeddings/`, declared in the manifest (model,
     dimension, chunk size, count, optional digest) and covered by its hashes like any file.
@@ -263,7 +263,7 @@ join from a technique to the documents tagged with it.
     text, before the old rows are removed. An update — full or delta — therefore re-embeds
     only what changed.
 - **Fusion**: Take the lexical and the vector top 4N and merge them with RRF (Reciprocal Rank
-  Fusion, k = 60), returning the top N (`knowledge/hybrid.go`). Without the vector path —
+  Fusion, k = 60), returning the top N (`offlinekb/hybrid.go`). Without the vector path —
   no embedder, no pgvector, no vectors of the current model yet, or a failed query
   embedding — return the lexical ranking as is.
 
@@ -375,7 +375,7 @@ including the embedding endpoint (Phase 2, see §8):
 - `traffic/offline.go`: a readable 403 for plain and intercepted requests, and a refusal at
   dial time for tunnels.
 - Gates in `mcphttp`, `archivestore`, and the server's proxy and web-search settings.
-- The embedding client (`knowledge/embed.go`) dials through `offline.GuardDial` and refuses a
+- The embedding client (`offlinekb/embed.go`) dials through `offline.GuardDial` and refuses a
   non-local endpoint with `CheckURLLocal`.
 
 The configuration-time checks (`CheckEndpointLocal` / `CheckURLLocal`) now resolve names, so a
@@ -435,7 +435,7 @@ compose service such as `http://ollama:11434` counts as local.
   when the installation has no baked templates. Independently of the version, a hit carries
   `local_path` only when that exact file exists locally, so it never names a template the
   local nuclei cannot open (a revision difference within the same path is what the warning
-  is for). Templates are parsed (`knowledge/nuclei.go`): id, name, severity, tags, CVE and
+  is for). Templates are parsed (`offlinekb/nuclei.go`): id, name, severity, tags, CVE and
   CWE classification, vendor/product; other files under `templates/` are indexed as text.
 - **Licensing**: Sources come under different licenses, some with share-alike or
   non-commercial terms. Record each source's license in the manifest and check
@@ -519,7 +519,7 @@ Phase 2).
   (`chunk.go`), the Postgres store and search/lookup queries (`store.go`, `search.go`), and
   import orchestration with versioned activation, key pinning and downgrade protection
   (`import.go`).
-- **Migration** `db/migrations/0015_knowledge.sql`: `kb_packs` / `kb_key_pins` /
+- **Migration** `db/fork_migrations/0015_knowledge.sql`: `kb_packs` / `kb_key_pins` /
   `kb_documents` / `kb_chunks` / `kb_cpe_matches` with a generated `tsvector` + GIN index.
   It creates no extension, so a role without `CREATE EXTENSION` rights can apply it;
   `pg_trgm` (trigram indexes) and pgvector are created at runtime, best effort.
@@ -538,13 +538,13 @@ Phase 2).
 
 **Phase 2 status (2026-11-27)**: hybrid search is implemented.
 
-- **Embedding client** (`knowledge/embed.go`): Ollama (`/api/embed`) and OpenAI-compatible
+- **Embedding client** (`offlinekb/embed.go`): Ollama (`/api/embed`) and OpenAI-compatible
   (`/v1/embeddings`) formats, configured by `ARTEX_KNOWLEDGE_EMBED_*`; the endpoint must be
   local in offline mode and every call dials through `offline.GuardDial`.
-- **Runtime pgvector** (`knowledge/vector.go`): the extension and `kb_embeddings` (an HNSW
+- **Runtime pgvector** (`offlinekb/vector.go`): the extension and `kb_embeddings` (an HNSW
   cosine index) are created at runtime when pgvector is available, never in the
   checksum-locked migration; a change of embedding dimension rebuilds the table.
-- **Hybrid ranking** (`knowledge/hybrid.go`): lexical (tsvector) and vector results fused
+- **Hybrid ranking** (`offlinekb/hybrid.go`): lexical (tsvector) and vector results fused
   with Reciprocal Rank Fusion. The vector index builds in the background after import (and at
   startup for an already-active pack), serialized so concurrent builds don't race; search
   stays lexical until the vectors land, and degrades to lexical if the embedder or pgvector
@@ -556,15 +556,15 @@ Phase 2).
 
 **Phase 3 status (2026-11-28)**: implemented.
 
-- **nuclei-templates** (option D, `knowledge/nuclei.go`): templates are parsed and
+- **nuclei-templates** (option D, `offlinekb/nuclei.go`): templates are parsed and
   indexed with their id, CVEs, severity and tags; `lookup_cve` links them and
   `search_technique` returns them, both with `local_path` when the installation has the
   file; the templates version is compared with the image's at import (§5).
-- **Delta packs** (`knowledge/delta.go`, §4.1): accepted on top of exactly their base,
+- **Delta packs** (`offlinekb/delta.go`, §4.1): accepted on top of exactly their base,
   merged with hard links and indexed like a full pack; `build -base … -delta-out …` makes
   them.
 - **Precomputed in-pack embeddings** and **reuse across updates**
-  (`knowledge/embedfile.go`, §4.2).
+  (`offlinekb/embedfile.go`, §4.2).
 - **Verified**: unit tests for template parsing, the vector file format, the builder's
   vector reuse, delta computation and merge, and the version warning; Postgres integration
   tests (`postgres:16-alpine` and `pgvector/pgvector:pg16`) for template links and local
@@ -592,14 +592,14 @@ Phase plan:
 
 **Phase 4 status (2026-11-28)**: ATT&CK is implemented.
 
-- **STIX parser** (`knowledge/attack.go`): `attack/*.json` bundles (enterprise / ics /
+- **STIX parser** (`offlinekb/attack.go`): `attack/*.json` bundles (enterprise / ics /
   mobile) are parsed into `technique` documents — id (T####, T####.###), name, tactics,
   platforms, data sources, detection; revoked and deprecated techniques are skipped, and a
   sub-technique tags its parent so a lookup of the parent reaches it.
 - **Technique tags** (migration `0016_knowledge_attack.sql`): `technique_ids` on every
   document; nuclei templates contribute ATT&CK ids found in their tags
   (`NormalizeTechniqueID` accepts `T1190`, `t1190`, `attack.t1059.001`).
-- **`lookup_technique`** (`knowledge/search.go`, `agent/knowledge_tools.go`): resolves a
+- **`lookup_technique`** (`offlinekb/search.go`, `agent/knowledge_tools.go`): resolves a
   technique and returns the local documents tagged with it; `lookup_cve` surfaces the
   techniques its templates map to.
 - **Builder**: `build -attack DIR -attack-version TAG`.

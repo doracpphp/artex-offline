@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/doracpphp/artex-offline/agent"
-	"github.com/doracpphp/artex-offline/knowledge"
+	"github.com/doracpphp/artex-offline/offlinekb"
 )
 
 // Offline knowledge search wiring (docs/offline-knowledge-search.md). The store
@@ -35,18 +35,18 @@ func (s *Server) initKnowledge(dataDir string) {
 	if s.m == nil || s.m.pg == nil {
 		return
 	}
-	cfg := knowledge.LoadConfig(dataDir)
+	cfg := offlinekb.LoadConfig(dataDir)
 	if !cfg.Enabled {
-		log.Printf("[knowledge] disabled (%s=0): search_* / lookup_* tools are not offered", knowledge.EnabledEnv)
+		log.Printf("[knowledge] disabled (%s=0): search_* / lookup_* tools are not offered", offlinekb.EnabledEnv)
 		return
 	}
-	store := knowledge.NewStore(s.m.pg.DB, cfg)
+	store := offlinekb.NewStore(s.m.pg.DB, cfg)
 	// Trigram indexes speed up the ILIKE fallback; best effort (no rights, or a
 	// Postgres without contrib, only makes that fallback slower).
 	if err := store.EnsureTrigramIndexes(s.ctx); err != nil {
 		log.Printf("[knowledge] pg_trgm unavailable (%v): identifier and partial-name search use sequential scans", err)
 	}
-	if keys, err := knowledge.TrustedKeyList(); err != nil {
+	if keys, err := offlinekb.TrustedKeyList(); err != nil {
 		log.Printf("[knowledge] signing keys: %v (imports are refused until this is fixed)", err)
 	} else {
 		for _, k := range keys {
@@ -56,7 +56,7 @@ func (s *Server) initKnowledge(dataDir string) {
 	// Optional local embedding model for hybrid (lexical + vector) search. Without
 	// one, or without pgvector, search is lexical-only. An invalid endpoint (e.g.
 	// a cloud host in offline mode) is logged and the feature stays lexical.
-	embedder, err := knowledge.NewEmbedderFromEnv()
+	embedder, err := offlinekb.NewEmbedderFromEnv()
 	if err != nil {
 		log.Printf("[knowledge] embedding disabled: %v (search is lexical-only)", err)
 	} else if embedder != nil {
@@ -79,14 +79,14 @@ func (s *Server) initKnowledge(dataDir string) {
 		log.Printf("[knowledge] enabled; no pack imported yet (import one with POST /api/knowledge/import, see docs/offline-knowledge-search.md)")
 	}
 	if embedder != nil {
-		cfg, _ := knowledge.LoadEmbedConfig()
+		cfg, _ := offlinekb.LoadEmbedConfig()
 		log.Printf("[knowledge] hybrid search: embedding model %q at %s (vector index builds in the background when pgvector is available)", cfg.Model, cfg.Endpoint)
 	}
 }
 
 // anyActivePack reports the version of some active pack (packs share one id in
 // Phase 1, so this is the active pack's version), for the startup log.
-func anyActivePack(ctx context.Context, store *knowledge.Store) (string, bool, error) {
+func anyActivePack(ctx context.Context, store *offlinekb.Store) (string, bool, error) {
 	packs, err := store.ListPacks(ctx)
 	if err != nil {
 		return "", false, err
@@ -123,7 +123,7 @@ func (s *Server) listKnowledgePacks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := map[string]any{"enabled": true, "active": knowledgeActive.Load(), "packs": packs, "key_pins": pins}
-	if keys, err := knowledge.TrustedKeyList(); err != nil {
+	if keys, err := offlinekb.TrustedKeyList(); err != nil {
 		out["trusted_keys_error"] = err.Error()
 	} else {
 		out["trusted_keys"] = keys
@@ -147,15 +147,15 @@ func (s *Server) listKnowledgePacks(w http.ResponseWriter, r *http.Request) {
 // second import while one runs is refused with 409.
 func (s *Server) importKnowledgePack(w http.ResponseWriter, r *http.Request) {
 	if s.knowledge == nil {
-		writeErr(w, 400, "knowledge search is disabled ("+knowledge.EnabledEnv+"=0)")
+		writeErr(w, 400, "knowledge search is disabled ("+offlinekb.EnabledEnv+"=0)")
 		return
 	}
-	keys, err := knowledge.TrustedKeys()
+	keys, err := offlinekb.TrustedKeys()
 	if err != nil {
 		writeErr(w, 400, "knowledge signing keys: "+err.Error())
 		return
 	}
-	opt := knowledge.ImportOptions{
+	opt := offlinekb.ImportOptions{
 		AllowDowngrade: truthy(r.URL.Query().Get("allow_downgrade")),
 		Repin:          truthy(r.URL.Query().Get("repin")),
 		// nuclei-templates baked into the image, for the version check (docs §5).
@@ -211,7 +211,7 @@ func (s *Server) importKnowledgePack(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(s.ctx, 30*time.Minute)
 	defer cancel()
 	res, err := s.knowledge.Import(ctx, packPath, keys, opt)
-	if errors.Is(err, knowledge.ErrImportBusy) {
+	if errors.Is(err, offlinekb.ErrImportBusy) {
 		writeErr(w, 409, err.Error())
 		return
 	}

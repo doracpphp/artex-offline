@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/doracpphp/artex-offline/db"
 )
@@ -231,7 +232,7 @@ func TestBuildDuplicateState_CapsPerEntry(t *testing.T) {
 
 func TestBuildDuplicateState_Caps(t *testing.T) {
 	var many []TriageCandidate
-	for i := 0; i < 200; i++ {
+	for i := range 200 {
 		many = append(many, TriageCandidate{FindingID: int64(i), Summary: strings.Repeat("x", 200)})
 	}
 	st := buildDuplicateState(triageCandidate(), many)
@@ -280,13 +281,13 @@ func TestTriageThresholdConcurrentSetAndRead(t *testing.T) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		for i := 0; i < 2000; i++ {
+		for i := range 2000 {
 			SetTriageMinConfidence(0.3 + 0.4*float64(i%2))
 		}
 	}()
 	go func() {
 		defer wg.Done()
-		for i := 0; i < 2000; i++ {
+		for range 2000 {
 			_ = triageDuplicateHit(DuplicateAnswer{DuplicateOf: 5, Confidence: 0.6})
 		}
 	}()
@@ -306,5 +307,15 @@ func TestSetTriageMinConfidenceZeroRestoresDefault(t *testing.T) {
 	}
 	if !triageDuplicateHit(DuplicateAnswer{DuplicateOf: 5, Confidence: 0.5}) {
 		t.Fatal("0.5 must hit at the restored default")
+	}
+}
+
+func TestTriageFirstLineRespectsUTF8RuneBoundary(t *testing.T) {
+	line := triageFirstLine([]byte(strings.Repeat("a", 199) + "€tail"))
+	if !utf8.ValidString(line) {
+		t.Fatalf("triageFirstLine produced invalid UTF-8: %q", line)
+	}
+	if line != strings.Repeat("a", 199) {
+		t.Fatalf("got %d bytes (%q), want 199 ASCII bytes", len(line), line)
 	}
 }

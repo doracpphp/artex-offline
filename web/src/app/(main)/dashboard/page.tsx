@@ -21,28 +21,16 @@ import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { type ChartConfig, ChartContainer, ChartTooltip, ChartTooltipContent } from "@/components/ui/chart";
 import { Progress } from "@/components/ui/progress";
-import { api } from "@/lib/api";
-import type {
-  Activity,
-  Agent,
-  ConvTokenSummary,
-  Finding,
-  InterceptPending,
-  LLMProfile,
-  MCPServer,
-  Settings,
-  SkillItem,
-  Stats,
-  Task,
-  TokenTotal,
-  Tool,
-  TrafficExchange,
-  UsageStats,
-} from "@/lib/types";
-import { cn } from "@/lib/utils";
 import { t } from "@/i18n";
+import { api } from "@/lib/api";
+import { formatTokens } from "@/lib/format";
 import { setVisibleInterval } from "@/lib/polling";
+import type { Activity } from "@/lib/types";
+import { cn } from "@/lib/utils";
 import { useActiveCompany } from "@/stores/company/company-store";
+
+import { dashboardPageReducer, initialDashboardPageState } from "./_state/dashboard-page.reducer";
+import { firstTokenDay } from "./_state/token-chart";
 
 // ── chart constants ───────────────────────────────────────────────────────────
 
@@ -64,12 +52,6 @@ function fmtRel(ts?: string | number): string {
   const h = Math.floor(m / 60);
   if (h < 24) return t("{n}h ago", { n: h });
   return t("{n}d ago", { n: Math.floor(h / 24) });
-}
-
-function fmtTokens(n: number): string {
-  if (n >= 1_000_000) return (n / 1_000_000).toFixed(1) + "M";
-  if (n >= 1000) return (n / 1000).toFixed(1) + "k";
-  return String(n);
 }
 
 const ASSET_TYPE_LABELS: Record<string, string> = {
@@ -136,23 +118,11 @@ export default function DashboardPage() {
   // The sidebar's company switcher narrows the finding-derived panels to that
   // company (server-side `company` filter). Undefined means all companies.
   const company = useActiveCompany();
-  // data state
-  const [tasks, setTasks] = React.useState<Task[]>([]);
-  const [findings, setFindings] = React.useState<Finding[]>([]);
-  const [stats, setStats] = React.useState<Stats | null>(null);
-  const [settings, setSettings] = React.useState<Settings | null>(null);
-  const [pending, setPending] = React.useState<InterceptPending[]>([]);
-  const [activity, setActivity] = React.useState<Activity[]>([]);
-  const [tokens, setTokens] = React.useState<TokenTotal | null>(null);
-  const [convTokens, setConvTokens] = React.useState<ConvTokenSummary[]>([]);
-  const [usageStats, setUsageStats] = React.useState<UsageStats | null>(null);
-  const [assetCounts, setAssetCounts] = React.useState<Record<string, number>>({});
-  const [traffic, setTraffic] = React.useState<TrafficExchange[]>([]);
-  const [agents, setAgents] = React.useState<Agent[]>([]);
-  const [mcpServers, setMcpServers] = React.useState<MCPServer[]>([]);
-  const [skills, setSkills] = React.useState<SkillItem[]>([]);
-  const [tools, setTools] = React.useState<Tool[]>([]);
-  const [llmProfiles, setLLMProfiles] = React.useState<LLMProfile[]>([]);
+  const [state, dispatch] = React.useReducer(dashboardPageReducer, initialDashboardPageState);
+  const { tasks, live, system, tokenView } = state;
+  const { findings, stats, settings, pending, activity, convTokens } = live;
+  const { traffic, assetCounts, tools, llmProfiles, usageStats } = system;
+  const { version: tokenVersion, tab: tokenTab, days: tokenDays } = tokenView;
 
   // The task list is the most expensive dashboard source. Poll it independently
   // so a large history cannot hold back every other dashboard panel.
@@ -169,7 +139,7 @@ export default function DashboardPage() {
         const nextSignature = JSON.stringify(tr.tasks);
         if (nextSignature !== signature) {
           signature = nextSignature;
-          setTasks(tr.tasks);
+          dispatch({ type: "tasksLoaded", tasks: tr.tasks });
         }
       } catch {
         /* transient errors — next poll retries */
@@ -203,13 +173,18 @@ export default function DashboardPage() {
           api.conversationTokens(),
         ]);
         if (!alive) return;
-        setFindings(findings);
-        setStats(stats);
-        setSettings(settings);
-        setPending(pending);
-        setActivity(activity.items);
-        setTokens(tokens.total ?? null);
-        setConvTokens(conversationTokens);
+        dispatch({
+          type: "liveLoaded",
+          live: {
+            findings,
+            stats,
+            settings,
+            pending,
+            activity: activity.items,
+            tokens: tokens.total ?? null,
+            convTokens: conversationTokens,
+          },
+        });
       } catch {
         // Preserve stale data and retry on the next interval.
       } finally {
@@ -240,14 +215,19 @@ export default function DashboardPage() {
           api.usageStats(365),
         ]);
         if (!alive) return;
-        setTraffic(traf.exchanges ?? []);
-        setAssetCounts(counts ?? {});
-        setAgents(agentList);
-        setMcpServers(mcpList);
-        setSkills(skillList);
-        setTools(toolList);
-        setLLMProfiles(profileList);
-        setUsageStats(usage);
+        dispatch({
+          type: "systemLoaded",
+          system: {
+            traffic: traf.exchanges ?? [],
+            assetCounts: counts ?? {},
+            agents: agentList,
+            mcpServers: mcpList,
+            skills: skillList,
+            tools: toolList,
+            llmProfiles: profileList,
+            usageStats: usage,
+          },
+        });
       } catch {
         /* transient errors */
       }
@@ -333,13 +313,6 @@ export default function DashboardPage() {
   // ── token stats per LLM profile ──────────────────────────────────────────
   // tasks whose llm_profile_id is null/undefined used the active default profile
   const defaultProfileId = activeProfile ? Number(activeProfile.id) : null;
-
-  // Data source toggle: old = activity (task.tokens + conversations), new = the llm_usage metering ledger.
-  const [tokenVersion, setTokenVersion] = React.useState<"old" | "new">("old");
-  // selected profile tab: "all" = all; number = specific profile id
-  const [tokenTab, setTokenTab] = React.useState<number | null | "all">("all");
-  // day range for the daily bar chart
-  const [tokenDays, setTokenDays] = React.useState<7 | 30 | 90 | 180 | 365>(30);
 
   // profile name → id, mapping llm_usage profile_name to the existing profile tabs.
   const profileIdByName = React.useMemo(() => {
@@ -428,11 +401,10 @@ export default function DashboardPage() {
       : { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, taskCount: 0 };
   }, [tokenTab, tokenByProfile]);
 
+  const cutoff = firstTokenDay(tokenDays);
+
   // Old daily: buckets each task/conversation's total by its creation date (approximate, not real daily spend).
   const dailyTokenDataOld = React.useMemo(() => {
-    const now = new Date();
-    now.setDate(now.getDate() - tokenDays);
-    const cutoff = now.toISOString().slice(0, 10);
     const m = new Map<string, { input: number; output: number; cacheRead: number }>();
     const fold = (date: string, inp: number, out: number, cr: number) => {
       if (date < cutoff) return;
@@ -453,13 +425,10 @@ export default function DashboardPage() {
       fold(c.created_at.slice(0, 10), c.input_tokens, c.output_tokens, c.cache_read_tokens);
     }
     return [...m.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([date, v]) => ({ date: date.slice(5), ...v }));
-  }, [tasks, convTokens, tokenDays, tokenTab, defaultProfileId]);
+  }, [tasks, convTokens, cutoff, tokenTab, defaultProfileId]);
 
   // New daily: real daily spend from llm_usage (ts is the actual call time).
   const dailyTokenDataNew = React.useMemo(() => {
-    const now = new Date();
-    now.setDate(now.getDate() - tokenDays);
-    const cutoff = now.toISOString().slice(0, 10);
     const m = new Map<string, { input: number; output: number; cacheRead: number }>();
     for (const d of usageStats?.daily ?? []) {
       if (d.date < cutoff) continue;
@@ -472,7 +441,7 @@ export default function DashboardPage() {
       });
     }
     return [...m.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([date, v]) => ({ date: date.slice(5), ...v }));
-  }, [usageStats, tokenDays, tokenTab, profileIdByName, defaultProfileId]);
+  }, [usageStats, cutoff, tokenTab, profileIdByName, defaultProfileId]);
 
   const dailyTokenData = tokenVersion === "new" ? dailyTokenDataNew : dailyTokenDataOld;
 
@@ -590,14 +559,14 @@ export default function DashboardPage() {
               <ZapIcon className="size-3" /> {t("Token usage")}
             </div>
             <div className="text-2xl font-semibold tabular-nums">
-              {fmtTokens(displayedTokens.input + displayedTokens.output) || "—"}
+              {formatTokens(displayedTokens.input + displayedTokens.output) || "—"}
             </div>
           </CardHeader>
           <CardContent className="text-[10px] text-muted-foreground">
             {t("In {input} (incl. cache {cache}) · Out {output}", {
-              input: fmtTokens(displayedTokens.input),
-              cache: fmtTokens(displayedTokens.cacheRead),
-              output: fmtTokens(displayedTokens.output),
+              input: formatTokens(displayedTokens.input),
+              cache: formatTokens(displayedTokens.cacheRead),
+              output: formatTokens(displayedTokens.output),
             })}
           </CardContent>
         </Card>
@@ -611,7 +580,7 @@ export default function DashboardPage() {
             <ZapIcon className="size-3.5 text-muted-foreground" />
             {t("LLM token usage")}
             {/* Data source toggle: old = activity stats (includes historical tasks), new = the llm_usage metering ledger (more accurate, only covers data since it was enabled) */}
-            <div className="ml-1 flex gap-0.5 rounded-md border bg-muted/30 p-0.5">
+            <div className="ms-1 flex gap-0.5 rounded-md border bg-muted/30 p-0.5">
               {(
                 [
                   { v: "old", label: t("Old") },
@@ -621,7 +590,8 @@ export default function DashboardPage() {
                 <button
                   type="button"
                   key={v}
-                  onClick={() => setTokenVersion(v)}
+                  aria-pressed={tokenVersion === v}
+                  onClick={() => dispatch({ type: "tokenViewChanged", patch: { version: v } })}
                   title={
                     v === "new"
                       ? t(
@@ -650,7 +620,8 @@ export default function DashboardPage() {
           <div className="flex flex-wrap items-center gap-1">
             <button
               type="button"
-              onClick={() => setTokenTab("all")}
+              aria-pressed={tokenTab === "all"}
+              onClick={() => dispatch({ type: "tokenViewChanged", patch: { tab: "all" } })}
               className={cn(
                 "rounded-md px-2.5 py-1 text-[10px] font-medium transition-colors",
                 tokenTab === "all"
@@ -668,7 +639,8 @@ export default function DashboardPage() {
                 <button
                   type="button"
                   key={p.id}
-                  onClick={() => setTokenTab(resolvedKey)}
+                  aria-pressed={tokenTab === resolvedKey}
+                  onClick={() => dispatch({ type: "tokenViewChanged", patch: { tab: resolvedKey } })}
                   className={cn(
                     "flex items-center gap-1 rounded-md px-2.5 py-1 text-[10px] font-medium transition-colors",
                     tokenTab === resolvedKey
@@ -704,7 +676,7 @@ export default function DashboardPage() {
             <div>
               <div className="text-[10px] text-muted-foreground">{t("Total (input+output)")}</div>
               <div className="mt-0.5 text-3xl font-bold tabular-nums tracking-tight">
-                {fmtTokens(displayedTokens.input + displayedTokens.output) || "—"}
+                {formatTokens(displayedTokens.input + displayedTokens.output) || "—"}
               </div>
               <div className="mt-0.5 text-[10px] text-muted-foreground">
                 {t("{count} tasks", { count: displayedTokens.taskCount })}
@@ -741,7 +713,7 @@ export default function DashboardPage() {
                     <div key={label}>
                       <div className="mb-1 flex items-center justify-between text-[10px]">
                         <span className="text-muted-foreground">{label}</span>
-                        <span className={cn("font-mono font-semibold tabular-nums", text)}>{fmtTokens(value)}</span>
+                        <span className={cn("font-mono font-semibold tabular-nums", text)}>{formatTokens(value)}</span>
                       </div>
                       <div className="h-1.5 overflow-hidden rounded-full bg-muted">
                         <div
@@ -800,7 +772,8 @@ export default function DashboardPage() {
                   <button
                     type="button"
                     key={days}
-                    onClick={() => setTokenDays(days)}
+                    aria-pressed={tokenDays === days}
+                    onClick={() => dispatch({ type: "tokenViewChanged", patch: { days } })}
                     className={cn(
                       "rounded px-2.5 py-0.5 text-[9px] font-medium transition-colors",
                       tokenDays === days
@@ -834,7 +807,7 @@ export default function DashboardPage() {
                     interval="preserveStartEnd"
                   />
                   <YAxis
-                    tickFormatter={(v) => fmtTokens(Number(v))}
+                    tickFormatter={(v) => formatTokens(Number(v))}
                     tickLine={false}
                     axisLine={false}
                     tick={{ fontSize: 10 }}
@@ -851,7 +824,7 @@ export default function DashboardPage() {
                               {(dailyTrendConfig as Record<string, { label: string }>)[String(name)]?.label ??
                                 String(name)}
                             </span>
-                            <span className="font-mono font-semibold tabular-nums">{fmtTokens(Number(value))}</span>
+                            <span className="font-mono font-semibold tabular-nums">{formatTokens(Number(value))}</span>
                           </div>
                         )}
                       />
@@ -919,7 +892,7 @@ export default function DashboardPage() {
                     <div className="text-[11px] font-medium">{kindLabel(a)}</div>
                     <div className="mt-0.5 truncate text-[10px] text-muted-foreground">{a.summary}</div>
                   </div>
-                  <div className="shrink-0 text-right">
+                  <div className="shrink-0 text-end">
                     <Badge variant="outline" className="px-1.5 py-0 text-[9px] text-muted-foreground">
                       {t(a.kind)}
                     </Badge>
@@ -999,7 +972,7 @@ export default function DashboardPage() {
               {["Task", "Status", "Engine", "Goal progress", "In flight", "Last activity"].map((h) => (
                 <th
                   key={h}
-                  className="px-4 py-2 text-left text-[9px] font-semibold uppercase tracking-widest text-muted-foreground first:pl-4"
+                  className="px-4 py-2 text-start text-[9px] font-semibold uppercase tracking-widest text-muted-foreground first:ps-4"
                 >
                   {t(h)}
                 </th>
@@ -1078,7 +1051,7 @@ export default function DashboardPage() {
             <div className="flex flex-col gap-2">
               {assetByType.map(([type, count]) => (
                 <div key={type} className="flex items-center gap-2 text-xs">
-                  <span className="w-8 shrink-0 text-right text-[10px] text-muted-foreground">
+                  <span className="w-8 shrink-0 text-end text-[10px] text-muted-foreground">
                     {ASSET_TYPE_LABELS[type] ?? type}
                   </span>
                   <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-muted">
@@ -1087,7 +1060,7 @@ export default function DashboardPage() {
                       style={{ width: `${(count / assetMax) * 100}%` }}
                     />
                   </div>
-                  <span className="w-4 text-right tabular-nums">{count}</span>
+                  <span className="w-4 text-end tabular-nums">{count}</span>
                 </div>
               ))}
             </div>
@@ -1187,7 +1160,9 @@ export default function DashboardPage() {
               </div>
               {settings && !settings.traffic_capture && (
                 <p className="mt-1.5 text-[10px] leading-relaxed text-amber-500">
-                  {t("Traffic capture is off: findings stay recorded, but captured HTTP traffic is required for provable findings.")}{" "}
+                  {t(
+                    "Traffic capture is off: findings stay recorded, but captured HTTP traffic is required for provable findings.",
+                  )}{" "}
                   <Link href="/system/settings" className="underline">
                     {t("Enable in settings")}
                   </Link>

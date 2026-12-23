@@ -8,7 +8,7 @@ import (
 
 	acperm "github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
-	"github.com/doracpphp/artex-offline/knowledge"
+	"github.com/doracpphp/artex-offline/offlinekb"
 )
 
 // Offline knowledge-search tools (docs/offline-knowledge-search.md §4.3). They
@@ -23,15 +23,15 @@ import (
 // catalog when no pack is active (SetKnowledgeAvailable), so in practice the
 // message is only seen in a misconfiguration.
 
-// KnowledgeStore is the subset of *knowledge.Store the tools use, so tests can
+// KnowledgeStore is the subset of *offlinekb.Store the tools use, so tests can
 // substitute a fake and the agent package does not hard-depend on the DB.
 type KnowledgeStore interface {
-	SearchExploits(ctx context.Context, query, typ, platform string, limit int) ([]knowledge.ExploitHit, error)
-	SearchTechnique(ctx context.Context, query string, limit int) ([]knowledge.TechniqueHit, error)
-	LookupCVE(ctx context.Context, cve string) (knowledge.CVEInfo, bool, error)
-	LookupTechnique(ctx context.Context, id string) (knowledge.TechniqueInfo, bool, error)
-	LookupSoftware(ctx context.Context, product, vendor, version string, limit int) ([]knowledge.SoftwareHit, error)
-	ReadKnowledge(ctx context.Context, ref string, chunk int) (knowledge.KnowledgeChunk, bool, error)
+	SearchExploits(ctx context.Context, query, typ, platform string, limit int) ([]offlinekb.ExploitHit, error)
+	SearchTechnique(ctx context.Context, query string, limit int) ([]offlinekb.TechniqueHit, error)
+	LookupCVE(ctx context.Context, cve string) (offlinekb.CVEInfo, bool, error)
+	LookupTechnique(ctx context.Context, id string) (offlinekb.TechniqueInfo, bool, error)
+	LookupSoftware(ctx context.Context, product, vendor, version string, limit int) ([]offlinekb.SoftwareHit, error)
+	ReadKnowledge(ctx context.Context, ref string, chunk int) (offlinekb.KnowledgeChunk, bool, error)
 	ReadDocumentFile(ctx context.Context, ref string, maxBytes int64) (data []byte, packID, sourcePath string, ok bool, err error)
 }
 
@@ -302,9 +302,9 @@ func (t *ToolSet) runCopyKnowledgeFile(ctx context.Context, in json.RawMessage, 
 		return actool.Errorf("ref is required"), nil
 	}
 	// The store opens the file confined to the active pack's directory and caps
-	// its size (knowledge.ReadDocumentFile); this tool runs with the server's
+	// its size (offlinekb.ReadDocumentFile); this tool runs with the server's
 	// identity, so it never opens a path itself.
-	data, _, sourcePath, ok, err := t.knowledge.ReadDocumentFile(ctx, a.Ref, knowledge.MaxDocumentFileBytes)
+	data, _, sourcePath, ok, err := t.knowledge.ReadDocumentFile(ctx, a.Ref, offlinekb.MaxDocumentFileBytes)
 	if err != nil {
 		return actool.Errorf("copy_knowledge_file: " + err.Error()), nil
 	}

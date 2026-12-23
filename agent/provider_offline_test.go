@@ -50,17 +50,17 @@ func TestQuotaAwareHTTPClientOfflineProxyGuard(t *testing.T) {
 	// only check the proxy's address, and the proxy forwards anywhere (prompts
 	// carry target data).
 	for _, p := range []string{"http://proxy.example.com:8080", "http://127.0.0.1:8080", "http://10.0.0.5:3128"} {
-		if _, err := quotaAwareHTTPClient(p, "", ""); err == nil {
+		if _, err := (Config{Proxy: p}).quotaAwareHTTPClient(""); err == nil {
 			t.Errorf("offline mode must refuse the LLM proxy %s", p)
 		}
 	}
 	// No proxy is allowed and installs the offline dial guard without error.
-	if _, err := quotaAwareHTTPClient("", "", ""); err != nil {
+	if _, err := (Config{}).quotaAwareHTTPClient(""); err != nil {
 		t.Errorf("offline mode with no proxy must build a client: %v", err)
 	}
 
 	t.Setenv("ARTEX_OFFLINE", "0")
-	if _, err := quotaAwareHTTPClient("http://proxy.example.com:8080", "", ""); err != nil {
+	if _, err := (Config{Proxy: "http://proxy.example.com:8080"}).quotaAwareHTTPClient(""); err != nil {
 		t.Errorf("with offline off, a public proxy must be allowed: %v", err)
 	}
 }

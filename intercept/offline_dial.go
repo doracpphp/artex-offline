@@ -45,6 +45,14 @@ func offlineDial(ctx context.Context, network, addr string, base dialFunc) (net.
 	return dialEach(ctx, base, network, ips, port)
 }
 
+// offlineGuarded is base with offlineDial in front of it, for a caller that
+// opens several addresses or hands the dialer on.
+func offlineGuarded(base dialFunc) dialFunc {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return offlineDial(ctx, network, addr, base)
+	}
+}
+
 // offlineFilter keeps the addresses of a checked target that offline mode
 // permits. It returns ips unchanged while offline mode is off, and a refusal
 // when none is permitted.

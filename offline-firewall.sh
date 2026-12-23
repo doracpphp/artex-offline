@@ -20,7 +20,8 @@
 # internet from this container. It does not stop (1) DNS lookups of public
 # names, which Docker's resolver forwards from the host, (2) a relay on an
 # allowed range that forwards onward (a LAN proxy, a service on the host), or
-# (3) other containers, which have their own network namespaces.
+# (3) other containers, which have their own network namespaces. Task workers
+# are held by their egress proxy instead, which applies the same address set.
 #
 # The outcome is written to $ARTEX_EGRESS_FIREWALL_STATUS (default
 # /run/artex/egress-firewall): "enforced", or "failed: <reason>". The server

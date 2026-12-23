@@ -281,6 +281,14 @@ this is the real boundary.
   - **Alternative for Linux hosts**: rules in the host's `DOCKER-USER` chain for a fixed
     compose subnet. These sit outside the container but need host root and per-host setup.
     The in-container approach also works under Docker Desktop.
+- **Task sandbox**: with `ARTEX_SANDBOX=required` agent commands run in per-task worker
+  containers, which this firewall does not cover. A worker sits on an internal network whose only
+  way out is its task's egress proxy, so that proxy is the boundary: `sandbox.EgressPolicy`
+  refuses every address outside the set above, whatever the approved scope says, and re-checks
+  the address it dials. The runner passes `ARTEX_OFFLINE` and `ARTEX_OFFLINE_ALLOW_CIDRS` to each
+  proxy, and replaces a proxy started under another setting. Set both variables for the panel
+  **and** the runner; the compose files read them from the same `.env`, the Helm chart from
+  `offline.enabled` and `offline.allowCIDRs`.
 - **Residual channels (documented, not closed)**:
   - **DNS**: names are resolved by Docker's embedded resolver, which forwards from the host.
     The firewall stops connections, not lookups, so a tool that tunnels data over DNS can
@@ -291,7 +299,8 @@ this is the real boundary.
     ARTEX itself refuses every configured proxy in offline mode (global, per-tool and LLM),
     but cannot stop an agent from using such a relay directly.
   - **Other containers** (e.g. browser MCP sidecars, a pgvector database) have their own
-    network namespaces and are not covered by this firewall.
+    network namespaces and are not covered by this firewall. Task workers are covered by their
+    egress proxy instead (above).
 - **Granularity caveat**: `--network none` goes too far, cutting off Postgres/LLM/targets as
   well. **When not offline** (`ARTEX_OFFLINE=0`), ARTEX needs to reach arbitrary targets
   (including the internet), so `start.sh` skips the firewall. The firewall only enforces "no

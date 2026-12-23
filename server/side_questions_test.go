@@ -21,6 +21,18 @@ import (
 	"github.com/doracpphp/artex-offline/sidequestion"
 )
 
+func TestSideModelTimeoutIdentity(t *testing.T) {
+	cfg := agent.Config{Format: "openai", BaseURL: "https://model.example/v1", Model: "example", Stream: true, ExtraBody: "{}"}
+	// Identity of this profile before per-profile timeouts were introduced.
+	const legacy = "c6c2b8822015d7051a3dfeacf7b628716e11aac33dd5ceba78eeb38abac0fa01"
+	for _, timeout := range []time.Duration{0, 10 * time.Minute, 90 * time.Second, -time.Second} {
+		cfg.RequestTimeout = timeout
+		if got := sideModel(cfg, 1, "example").Identity; got != legacy {
+			t.Errorf("timeout %s changed the saved identity to %s", timeout, got)
+		}
+	}
+}
+
 type sideHTTPProvider struct {
 	started chan llm.CompletionRequest
 	release chan struct{}
@@ -45,7 +57,7 @@ func (p *sideHTTPProvider) Stream(ctx context.Context, req llm.CompletionRequest
 	}
 }
 func (p *sideHTTPProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
-	if req.Thinking == "disabled" && p.summary != nil {
+	if sidequestion.IsSummaryRequest(req) && p.summary != nil {
 		msg, usage, err := p.summary(ctx, req)
 		return msg, "end_turn", usage, err
 	}
@@ -63,7 +75,7 @@ func TestSideHTTPPreparationCancellationAndClear(t *testing.T) {
 			f := newSideHTTPFixture(t)
 			p, path := f.conversation(t)
 			snap := f.checkpoint(t, p)
-			for i := 0; i < 21; i++ {
+			for i := range 21 {
 				e, _, err := f.m.pg.StartSideRequest(t.Context(), snap, fmt.Sprint(i), "past question")
 				if err != nil {
 					t.Fatal(err)
@@ -250,7 +262,7 @@ func TestSideHTTPBusyIsolationClearAndReconnect(t *testing.T) {
 	// SSE reconnect always starts with a cumulative snapshot even with Last-Event-ID.
 	httpServer := httptest.NewServer(f.handler)
 	defer httpServer.Close()
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		req, _ := http.NewRequest("GET", httpServer.URL+"/api/side-questions/"+e.ID+"/events", nil)
 		req.Header.Set("Authorization", "Bearer "+f.token)
 		req.Header.Set("Last-Event-ID", "999")
@@ -306,7 +318,7 @@ func TestSideHTTPBusyIsolationClearAndReconnect(t *testing.T) {
 func TestSideHTTPGlobalLimitTaskWorkerAndDeletion(t *testing.T) {
 	f := newSideHTTPFixture(t)
 	var requests []sidequestion.Exchange
-	for i := 0; i < 20; i++ {
+	for i := range 20 {
 		p, path := f.conversation(t)
 		f.checkpoint(t, p)
 		want := 202
@@ -402,7 +414,7 @@ func TestSideCheckpointPersistsBeforeAdmissionAndRestart(t *testing.T) {
 	if _, err = restarted.sideProvider(restored.Model); err != nil {
 		t.Fatal(err)
 	}
-	if req, err := sidequestion.BuildRequest(*restored, nil, "continue after restart"); err != nil || req.Messages[0].Text() != "live checkpoint" {
+	if req, err := sidequestion.CloneRequest(restored.Request); err != nil || llm.MessagesForAPI(req.Messages)[0].Text() != "live checkpoint" {
 		t.Fatal("restart cannot ask from stored context")
 	}
 	// All routes pass the same authentication middleware.

@@ -20,8 +20,7 @@ import (
 //go:embed migrations/*.sql
 var embeddedMigrationFiles embed.FS
 
-// Embedded migration files that EnsureLLMRecordsTable / EnsureLLMUsageTable
-// re-run on demand.
+// Original migrations for the LLM records and usage tables.
 const (
 	llmRecordsMigration = "0001_llm_records.sql"
 	llmUsageMigration   = "0002_llm_usage.sql"
@@ -38,7 +37,7 @@ func migrationsFS() fs.FS {
 }
 
 const schemaMigrationsTable = `
-CREATE TABLE IF NOT EXISTS schema_migrations (
+CREATE TABLE IF NOT EXISTS %s (
     version    INTEGER PRIMARY KEY,
     name       TEXT,
     checksum   TEXT,
@@ -103,19 +102,26 @@ func loadMigrations(fsys fs.FS) ([]migration, error) {
 // transaction together with its schema_migrations row; a failure rolls that one
 // back and stops, leaving earlier migrations applied.
 func applyMigrations(ctx context.Context, conn *sql.Conn, fsys fs.FS) error {
+	return applyMigrationSet(ctx, conn, fsys, "schema_migrations")
+}
+
+// applyMigrationSet is applyMigrations with the table that records the set: the
+// fork's own migrations keep their record apart (migrate_fork.go). table is a
+// constant of this package, never input.
+func applyMigrationSet(ctx context.Context, conn *sql.Conn, fsys fs.FS, table string) error {
 	migrations, err := loadMigrations(fsys)
 	if err != nil {
 		return err
 	}
-	if _, err := conn.ExecContext(ctx, schemaMigrationsTable); err != nil {
-		return fmt.Errorf("create schema_migrations: %w", err)
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf(schemaMigrationsTable, table)); err != nil {
+		return fmt.Errorf("create %s: %w", table, err)
 	}
 
 	type appliedRow struct{ name, checksum string }
 	applied := map[int]appliedRow{}
-	rows, err := conn.QueryContext(ctx, `SELECT version, COALESCE(name,''), COALESCE(checksum,'') FROM schema_migrations ORDER BY version`)
+	rows, err := conn.QueryContext(ctx, `SELECT version, COALESCE(name,''), COALESCE(checksum,'') FROM `+table+` ORDER BY version`)
 	if err != nil {
-		return fmt.Errorf("read schema_migrations: %w", err)
+		return fmt.Errorf("read %s: %w", table, err)
 	}
 	var appliedVersions []int
 	for rows.Next() {
@@ -123,16 +129,16 @@ func applyMigrations(ctx context.Context, conn *sql.Conn, fsys fs.FS) error {
 		var r appliedRow
 		if err := rows.Scan(&v, &r.name, &r.checksum); err != nil {
 			rows.Close()
-			return fmt.Errorf("read schema_migrations: %w", err)
+			return fmt.Errorf("read %s: %w", table, err)
 		}
 		applied[v] = r
 		appliedVersions = append(appliedVersions, v)
 	}
 	if err := rows.Close(); err != nil {
-		return fmt.Errorf("read schema_migrations: %w", err)
+		return fmt.Errorf("read %s: %w", table, err)
 	}
 	if err := rows.Err(); err != nil {
-		return fmt.Errorf("read schema_migrations: %w", err)
+		return fmt.Errorf("read %s: %w", table, err)
 	}
 
 	byVersion := map[int]migration{}
@@ -169,14 +175,14 @@ func applyMigrations(ctx context.Context, conn *sql.Conn, fsys fs.FS) error {
 		if _, done := applied[m.version]; done {
 			continue
 		}
-		if err := applyMigration(ctx, conn, m); err != nil {
+		if err := applyMigration(ctx, conn, m, table); err != nil {
 			return fmt.Errorf("migration %04d (%s): %w", m.version, m.name, err)
 		}
 	}
 	return nil
 }
 
-func applyMigration(ctx context.Context, conn *sql.Conn, m migration) error {
+func applyMigration(ctx context.Context, conn *sql.Conn, m migration, table string) error {
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -186,22 +192,24 @@ func applyMigration(ctx context.Context, conn *sql.Conn, m migration) error {
 	if _, err := tx.ExecContext(ctx, m.sql); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version, name, checksum) VALUES ($1, $2, $3)`, m.version, m.name, m.checksum); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO `+table+`(version, name, checksum) VALUES ($1, $2, $3)`, m.version, m.name, m.checksum); err != nil {
 		return fmt.Errorf("record: %w", err)
 	}
 	return tx.Commit()
 }
 
-// execEmbeddedMigration re-runs one embedded (idempotent) migration file in its
-// own transaction under the schema lock. It does not touch schema_migrations.
-// The lock is taken on a pooled connection, so this must never be called from
-// inside Open's withSchemaMigrationLock callback: it would wait on the lock
-// that callback's connection holds.
+// execEmbeddedMigration re-runs an idempotent migration without changing its record.
 func (d *DB) execEmbeddedMigration(name string) error {
 	content, err := fs.ReadFile(migrationsFS(), name)
 	if err != nil {
 		return err
 	}
+	return d.execSchemaDDL(string(content))
+}
+
+// execSchemaDDL runs on-demand setup in its own transaction under the schema
+// lock. Never call it from Open while the same lock is held on another connection.
+func (d *DB) execSchemaDDL(ddl string) error {
 	tx, err := d.Begin()
 	if err != nil {
 		return err
@@ -210,7 +218,7 @@ func (d *DB) execEmbeddedMigration(name string) error {
 	if err := coordinateWithSchemaMigration(tx); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(string(content)); err != nil {
+	if _, err := tx.Exec(ddl); err != nil {
 		return err
 	}
 	return tx.Commit()

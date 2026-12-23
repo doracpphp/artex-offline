@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/doracpphp/artex-offline/agent"
 	"github.com/doracpphp/artex-offline/intercept"
 )
 
@@ -282,16 +284,22 @@ func TestStageAskOperatorImageNeverOverwrites(t *testing.T) {
 // elsewhere.
 func TestOpenAskOperatorImageRefusesSwap(t *testing.T) {
 	dir, taskDir := askOperatorRunDirs(t)
+	root, err := os.OpenRoot(taskDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = root.Close() })
 	src := filepath.Join(taskDir, "i3", "shot.png")
+	rel := filepath.Join("i3", "shot.png")
 	outside := filepath.Join(dir, "outside.png")
 	if err := os.WriteFile(outside, []byte("outside"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	lst, err := os.Lstat(src)
+	lst, err := root.Lstat(rel)
 	if err != nil {
 		t.Fatal(err)
 	}
-	f, err := openAskOperatorImage(src, lst)
+	f, err := openAskOperatorImage(root, rel, lst)
 	if err != nil {
 		t.Fatalf("unchanged file: %v", err)
 	}
@@ -305,29 +313,92 @@ func TestOpenAskOperatorImageRefusesSwap(t *testing.T) {
 	if err := os.Rename(other, src); err != nil {
 		t.Fatal(err)
 	}
-	if f, err := openAskOperatorImage(src, lst); err == nil {
+	if f, err := openAskOperatorImage(root, rel, lst); err == nil {
 		f.Close()
 		t.Fatal("opened a file that replaced the checked one")
 	}
 
-	// A symlink to a file outside the run directory takes the path.
+	// A symlink to a file outside the run directory takes the path. os.Root
+	// refuses the absolute target because it leaves the task root.
 	if err := os.Remove(src); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(outside, src); err != nil {
 		t.Skipf("no symlink here: %v", err)
 	}
-	if f, err := openAskOperatorImage(src, lst); err == nil {
+	if f, err := openAskOperatorImage(root, rel, lst); err == nil {
 		f.Close()
 		t.Fatal("opened the target of a symlink that replaced the checked file")
 	}
 	// The swap came before the Lstat: the last component is a symlink.
-	if lst, err = os.Lstat(src); err != nil {
+	if lst, err = root.Lstat(rel); err != nil {
 		t.Fatal(err)
 	}
-	if f, err := openAskOperatorImage(src, lst); err == nil {
+	if f, err := openAskOperatorImage(root, rel, lst); err == nil {
 		f.Close()
 		t.Fatal("opened a path whose last component is a symlink")
+	}
+}
+
+// A run directory replaced by a symlink must not turn the task root into the
+// confinement root: the read stays anchored at tasks/<id>.
+func TestStageAskOperatorImageRejectsRunDirSymlink(t *testing.T) {
+	dir, taskDir := askOperatorRunDirs(t)
+	runDir := filepath.Join(taskDir, "i3")
+	moved := filepath.Join(taskDir, "i3.real")
+	if err := os.Rename(runDir, moved); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Remove(runDir)
+		_ = os.Rename(moved, runDir)
+	})
+	if err := os.Symlink("/", runDir); err != nil {
+		t.Skipf("no symlink here: %v", err)
+	}
+	// taskDir/shot.png is outside the run directory but inside the task. With the
+	// run directory symlinked to /, the old confinement root resolved to / and
+	// accepted it; the task root must not move.
+	outsideRun := filepath.Join(taskDir, "shot.png")
+	if err := os.WriteFile(outsideRun, []byte("outside the run dir"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if att, err := stageAskOperatorImage(dir, 7, 3, outsideRun); err == nil {
+		t.Fatalf("staged %v through a symlinked run directory", att)
+	}
+	if att, err := stageAskOperatorImage(dir, 7, 3, "shot.png"); err == nil {
+		t.Fatalf("staged %v through a symlinked run directory", att)
+	}
+}
+
+// A symlink inside the run directory must not lead to a sibling run directory.
+func TestStageAskOperatorImageRejectsSiblingSymlink(t *testing.T) {
+	dir, taskDir := askOperatorRunDirs(t)
+	link := filepath.Join(taskDir, "i3", "sibling")
+	if err := os.Symlink(filepath.Join("..", "main"), link); err != nil {
+		t.Skipf("no symlink here: %v", err)
+	}
+	if att, err := stageAskOperatorImage(dir, 7, 3, filepath.Join("sibling", "shot.png")); err == nil {
+		t.Fatalf("staged %v through a sibling symlink", att)
+	}
+}
+
+// uploads/ swapped for a symlink must not redirect the copy outside the task.
+func TestStageAskOperatorImageRejectsUploadsSymlink(t *testing.T) {
+	dir, taskDir := askOperatorRunDirs(t)
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(taskDir, "uploads")); err != nil {
+		t.Skipf("no symlink here: %v", err)
+	}
+	if att, err := stageAskOperatorImage(dir, 7, 3, "shot.png"); err == nil {
+		t.Fatalf("staged %v through a symlinked uploads directory", att)
+	}
+	entries, err := os.ReadDir(outside)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("wrote %d file(s) outside the task", len(entries))
 	}
 }
 
@@ -409,5 +480,46 @@ func TestAskOperatorEnvHandoffGuidance(t *testing.T) {
 		if !strings.Contains(desc, marker) {
 			t.Errorf("ask_operator description missing env-handoff marker %q", marker)
 		}
+	}
+}
+
+// On a task in Turbo mode nobody answers a question: ask_operator says so and
+// leaves the intent and the task as they are, instead of pausing an intent that
+// only the planner's next heartbeat would look at again.
+func TestAskOperatorDoesNotPauseATurboTask(t *testing.T) {
+	_, s, task := newSandboxPauseTestTask(t)
+	ctx := agent.WithRunInfo(context.Background(), agent.RunInfo{TaskID: mustTaskID(t, task.ID), IntentID: 4242})
+	tool := s.toolAskOperator()
+	input := json.RawMessage(`{"question":"run: curl -sI https://target.test and paste the status line","image_path":"missing.png"}`)
+
+	task.turbo.Store(true)
+	res, err := tool.Call(ctx, input, nil)
+	if err != nil || res.IsError {
+		t.Fatalf("ask_operator on a Turbo task: err=%v result=%q", err, res.Flatten())
+	}
+	if got := res.Flatten(); got != askOperatorTurboReply {
+		t.Fatalf("ask_operator on a Turbo task answered %q, want the Turbo reply", got)
+	}
+	if task.lifecycleSnapshot().Paused || s.engine.IsPaused(task.ID) {
+		t.Fatal("ask_operator paused a Turbo task")
+	}
+
+	// Without Turbo the same call takes the operator path: it reads the image
+	// first, which this run directory does not hold.
+	task.turbo.Store(false)
+	res, err = tool.Call(ctx, input, nil)
+	if err != nil || !res.IsError || res.Flatten() == askOperatorTurboReply {
+		t.Fatalf("ask_operator without Turbo: err=%v isError=%v result=%q, want the image error of the operator path", err, res.IsError, res.Flatten())
+	}
+}
+
+func TestAskOperatorTurboReplyAsksForABlockedFact(t *testing.T) {
+	for _, want := range []string{"Turbo", "not paused", "do not try to work around", "record_fact", "outcome blocked", "revisit_condition"} {
+		if !strings.Contains(askOperatorTurboReply, want) {
+			t.Errorf("Turbo reply does not say %q: %s", want, askOperatorTurboReply)
+		}
+	}
+	if desc := (&Server{}).toolAskOperator().Description(); !strings.Contains(desc, "Turbo") {
+		t.Errorf("ask_operator description does not mention Turbo: %s", desc)
 	}
 }

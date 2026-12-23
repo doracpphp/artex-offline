@@ -38,11 +38,13 @@ type ToolSeed struct {
 // Call.
 //
 // Deliberately EXCLUDES the SDK general tools actool.DefaultTools() (Read/Write/
-// Edit/MultiEdit/LS/Glob/Grep/Bash): every agent always has them, there is no
-// "bind to whom" trade-off, and most of their documentation lives in Prompt() (this
-// table only covers Description(), which would create misleading half-coverage).
-// Not seeded → no DB row → ToolResolve passes them through untouched, behavior
-// identical to before. Only artex's own domain tools enter the table as manageable.
+// Edit/MultiEdit/LS/Glob/Grep/Bash): whether an agent receives them is decided
+// by its role in code (execution agents — planner/worker/pentest/custom — get
+// them; pure orchestration agents — auto and mainagent — do not), and most of
+// their documentation lives in Prompt() (this table only covers Description(),
+// which would create misleading half-coverage). Not seeded → no DB row →
+// ToolResolve passes them through untouched for agents whose base includes them.
+// Only artex's own domain tools enter the table as manageable.
 func builtinToolsByAgent() map[string][]actool.CoreTool {
 	ts := NewToolSet(nil, "")
 	return map[string][]actool.CoreTool{
@@ -54,10 +56,11 @@ func builtinToolsByAgent() map[string][]actool.CoreTool {
 		// into the store. Shares the same managed tools with mainagent; the web UI can
 		// edit description/schema and check them per agent.
 		"goals": {ts.setGoals(), ts.setConstraints()},
-		// auto binds the finding-reporting + asset-management tools by default; other
-		// domain tools can be checked on demand in the UI.
-		// New databases are seeded from here; old databases are migrated by seedAutoDefaultBindings.
-		"auto": {ts.addFinding(), ts.insertAssets(), ts.addCompanyScope(), ts.listAssets(), ts.listCompanies()},
+		// auto binds the orchestration/goal/constraint + finding/asset tools by default;
+		// other domain tools can be checked on demand in the UI.
+		// New databases are seeded from here; old databases are migrated by seedAutoDefaultBindings
+		// and seedAutoGoalConstraintBindings.
+		"auto": {ts.addFinding(), ts.insertAssets(), ts.addCompanyScope(), ts.listAssets(), ts.listCompanies(), ts.setGoals(), ts.setConstraints()},
 		// pentest (solo pentest agent) binds by default: list assets / insert assets /
 		// report finding / list findings / list companies.
 		// New databases are seeded from here; old databases are migrated by seedPentestDefaultBindings.
@@ -162,8 +165,27 @@ func DecorateTool(t actool.CoreTool, desc string, schema map[string]any) actool.
 	if len(schema) == 0 {
 		schema = t.InputSchema()
 	}
+	if t.Name() == "list_goals" {
+		schema = listGoalsSchema()
+	}
 	if t.Name() == "record_fact" {
 		schema = RepairRecordFactSchema(schema)
+	}
+	if t.Name() == "record_coverage" {
+		if desc == legacyRecordCoverageDescription {
+			desc = t.Description()
+		}
+		schema = repairCoverageSchema(schema)
+	}
+	if t.Name() == "node_detail" {
+		if desc == legacyNodeDetailDescription || desc == legacyNodeDetailDescriptionAssets {
+			desc = t.Description()
+		}
+		schema = repairNodeDetailSchema(schema)
+	}
+	if t.Name() == "get_worker_trace" {
+		desc = traceStepLimit.Replace(desc)
+		schema = repairWorkerTraceSchema(schema)
 	}
 	return &overriddenTool{CoreTool: t, desc: desc, schema: schema}
 }
@@ -189,15 +211,15 @@ func (o *overriddenTool) AcceptsRawInput() bool {
 }
 
 func (o *overriddenTool) Call(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
-	return o.CoreTool.Call(ctx, injectDefaults(in, o.schema), tc)
+	return o.CoreTool.Call(ctx, o.injectDefaults(in), tc)
 }
 
 // injectDefaults fills scalar parameter defaults declared in the (possibly edited)
 // schema into the input JSON whenever the model omitted the field or left it empty/
 // null. Structure (names/types/required) is untouched — only default values are
 // merged in.
-func injectDefaults(in json.RawMessage, schema map[string]any) json.RawMessage {
-	defs := scalarDefaults(schema)
+func (o *overriddenTool) injectDefaults(in json.RawMessage) json.RawMessage {
+	defs := scalarDefaults(o.schema)
 	if len(defs) == 0 {
 		return in
 	}
@@ -209,7 +231,13 @@ func injectDefaults(in json.RawMessage, schema map[string]any) json.RawMessage {
 	}
 	changed := false
 	for k, dv := range defs {
-		if cur, ok := m[k]; !ok || isEmptyJSON(cur) {
+		cur, provided := m[k]
+		// Only omission may opt into a catalog default for this flag.
+		// Leave explicit null and empty strings for the handler to reject.
+		if provided && k == "include_detail" && o.Name() == "search_all_worker_traces" {
+			continue
+		}
+		if !provided || isEmptyJSON(cur) {
 			m[k] = dv
 			changed = true
 		}

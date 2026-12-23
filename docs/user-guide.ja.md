@@ -48,6 +48,7 @@ ARTEX Offline を起動してから、最初のペネトレーションテスト
 
 2. `.env` を編集し、少なくとも次を設定します。
    - `POSTGRES_PASSWORD`
+   - `ARTEX_RUNNER_TOKEN`(`openssl rand -hex 32` などで生成した値)
    - ローカル LLM(例: `ARTEX_LLM_PROVIDER=ollama`、`ARTEX_LLM_BASE_URL=http://host.docker.internal:11434`)
 
    LLM は後から画面(**LLM**)でも登録できます。
@@ -55,7 +56,9 @@ ARTEX Offline を起動してから、最初のペネトレーションテスト
 3. 起動します。
 
    ```bash
-   docker compose up -d --build
+   docker compose build artex artex-runner
+   docker compose --profile build-only build artex-worker artex-egress-proxy
+   docker compose up -d
    ```
 
 4. ブラウザで **http://localhost:8787** を開くと、初期パスワードの設定画面(`/setup`)が表示されます。

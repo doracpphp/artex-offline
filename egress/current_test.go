@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"sync"
 	"testing"
+	"time"
 )
 
 // keepProfile restores the process profile after a test that changes it.
@@ -20,9 +21,7 @@ func TestSetProfileConcurrentAndConsistent(t *testing.T) {
 	names := []string{"off", "quiet", "balanced", "aggressive"}
 	var wg sync.WaitGroup
 	for i := range 8 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for j := range 200 {
 				p, _ := ProfileByName(names[(i+j)%len(names)])
 				SetProfile(p)
@@ -32,7 +31,7 @@ func TestSetProfileConcurrentAndConsistent(t *testing.T) {
 				}
 				_ = CurrentProfile()
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	for _, name := range names {
@@ -151,6 +150,41 @@ func TestSnapshotDoesNotReset(t *testing.T) {
 	g.report()
 	if s := g.Snapshot(); len(s) != 1 || s[0].RPM != 0 || s[0].PeakRPM != 3 {
 		t.Fatalf("snapshot after report = %+v, want rpm 0 and peak 3", s)
+	}
+}
+
+// A report due while a test holds the reporter waits for the release, so the
+// counters of Current stay those of the requests the test sent.
+func TestHoldReportDefersTheMinute(t *testing.T) {
+	keepProfile(t)
+	g := SetProfile(open)
+	release := HoldReport()
+	defer release()
+	srv := newServer(t, 0, nil)
+	tr := g.Transport("ns", nil)
+	for range 3 {
+		req, _ := http.NewRequest(http.MethodGet, srv.URL, nil)
+		resp, err := tr.RoundTrip(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+	}
+	done := make(chan struct{})
+	go func() { reportCurrent(); close(done) }()
+	select {
+	case <-done:
+		t.Fatal("the report ran during the hold")
+	case <-time.After(50 * time.Millisecond):
+	}
+	if s := g.Snapshot(); len(s) != 1 || s[0].RPM != 3 {
+		t.Fatalf("snapshot during the hold = %+v, want rpm 3", s)
+	}
+	release()
+	release()
+	<-done
+	if s := g.Snapshot(); len(s) != 1 || s[0].RPM != 0 || s[0].PeakRPM != 3 {
+		t.Fatalf("snapshot after the release = %+v, want rpm 0 and peak 3", s)
 	}
 }
 

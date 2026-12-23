@@ -42,7 +42,7 @@ func TestMarkdownBodyPacksWholeItemsWithinByteLimit(t *testing.T) {
 		t.Fatalf("the header should state how many items are not included in this message:\n%s", body[:minInt(400, len(body))])
 	}
 	// Only the first kept items should be included.
-	for i := 0; i < kept; i++ {
+	for i := range kept {
 		if !strings.Contains(body, "vuln"+itoa(i+1)) {
 			t.Fatalf("item %d should be in this message:\n%s", i+1, body)
 		}
@@ -99,6 +99,105 @@ func TestTelegramPackingUsesRuneBudget(t *testing.T) {
 	}
 	if !strings.Contains(text, "next message") {
 		t.Fatalf("should state that more items are not included:\n%.300s", text)
+	}
+}
+
+// TestTelegramPackingCountsEscapedText covers digest lines that carry HTML
+// metacharacters (an XSS title, a query string with &). They grow when escaped,
+// so packing must measure the escaped text: every item reported as kept has to
+// appear whole in the message, and the footer must survive.
+func TestTelegramPackingCountsEscapedText(t *testing.T) {
+	m := batchMsg(200)
+	m.WindowMinutes = 60
+	m.HomeURL = "https://artex.example.com/"
+	for i := range m.Items {
+		m.Items[i].Name = "Reflected XSS <script> in q param of /search, vuln" + itoa(i+1) + " end"
+		m.Items[i].Assets = []string{"https://shop.example.com/search?q=1&lang=en"}
+	}
+	text, kept := telegramHTML(m)
+	if n := utf8.RuneCountInString(text); n > telegramTextLimit {
+		t.Fatalf("body of %d characters exceeds the limit of %d", n, telegramTextLimit)
+	}
+	if kept <= 0 || kept >= len(m.Items) {
+		t.Fatalf("only a part should fit, got %d", kept)
+	}
+	for i := range kept {
+		if !strings.Contains(text, "vuln"+itoa(i+1)+" end") {
+			t.Fatalf("item %d of %d reported as kept is not whole in the message:\n...%s", i+1, kept, text[max(0, len(text)-300):])
+		}
+	}
+	if !strings.Contains(text, "View all on the platform</a>") {
+		t.Fatalf("the footer was cut off:\n...%s", text[max(0, len(text)-300):])
+	}
+}
+
+func TestTelegramTruncationKeepsLinks(t *testing.T) {
+	// With summary truncation disabled, the final message limit is the only
+	// guard. A digest also keeps its first item even when it alone is too big.
+	long := strings.Repeat("界&", telegramTextLimit)
+	single := singleMsg()
+	single.Limits = &Limits{}
+	single.Items[0].Summary = long
+	single.Items[0].DetailURL = "https://example.com/详情?id=42&view=full"
+	digest := batchMsg(2)
+	digest.Items[0].Assets = []string{long}
+
+	for _, tc := range []struct {
+		name string
+		msg  Message
+		link string
+	}{
+		{"single", single, `<a href="https://example.com/详情?id=42&amp;view=full">View details</a>`},
+		{"digest", digest, `<a href="https://artex.local/function/findings">View all on the platform</a>`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			text, kept := telegramHTML(tc.msg)
+			if kept != 1 || !strings.Contains(text, "界&amp;") {
+				t.Fatalf("expected part of the first item, kept %d", kept)
+			}
+			if n := utf8.RuneCountInString(text); n > telegramTextLimit {
+				t.Fatalf("message has %d characters, limit %d", n, telegramTextLimit)
+			}
+			body, ok := strings.CutSuffix(text, "\n\n"+tc.link)
+			if !ok {
+				t.Fatalf("missing complete link %q", tc.link)
+			}
+			if amp := strings.LastIndex(body, "&"); amp >= 0 && !strings.Contains(body[amp:], ";") {
+				t.Fatal("truncation split an HTML entity")
+			}
+		})
+	}
+}
+
+func TestTelegramTruncationBalancesBoldTags(t *testing.T) {
+	m := singleMsg()
+	m.Items[0].Severity = ""
+	// Move the cut through the title, its closing tag and the field labels.
+	const link = "\n\n" + `<a href="https://artex.local/function/findings/detail?id=42">View details</a>`
+	for n := 3900; n <= 4030; n++ {
+		m.Items[0].Name = strings.Repeat("界", n)
+		text, _ := telegramHTML(m)
+		body, ok := strings.CutSuffix(text, link)
+		if !ok || runeSize(text) > telegramTextLimit {
+			t.Fatalf("title length %d: link missing or message too long", n)
+		}
+		if !strings.Contains(body, "</b>") || strings.Count(body, "<b>") != strings.Count(body, "</b>") {
+			t.Errorf("title length %d: unbalanced bold tags", n)
+		}
+	}
+}
+
+func TestTelegramOmitsOversizedLink(t *testing.T) {
+	// The URL fits on its own, but the escaped link leaves no room for a header.
+	url := "https://example.com/" + strings.Repeat("x", telegramTextLimit-100)
+	for _, m := range []Message{singleMsg(), batchMsg(2)} {
+		m.Items[0].DetailURL, m.HomeURL = url, url
+		got, kept := telegramHTML(m)
+		m.Items[0].DetailURL, m.HomeURL = "", ""
+		want, count := telegramHTML(m)
+		if got != want || kept != count {
+			t.Errorf("batch=%t: oversized link changed the body or item count (%d, want %d)", m.Batch, kept, count)
+		}
 	}
 }
 

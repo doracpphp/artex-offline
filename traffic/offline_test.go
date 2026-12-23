@@ -87,8 +87,11 @@ func TestProxyOfflineRefusesPublic(t *testing.T) {
 func TestUpstreamForOffline(t *testing.T) {
 	offlineOn(t)
 	tr, _ := openTraffic(t)
+	const client = "127.0.0.1:50000"
+	tr.conns.Store(connKey(client), "conn")
+	tr.routes.Store("conn", &upstreamRoute{})
 	connect := func(authority string) *http.Request {
-		return &http.Request{Method: http.MethodConnect, Host: authority, URL: &url.URL{Host: authority}}
+		return &http.Request{RemoteAddr: client, Method: http.MethodConnect, Host: authority, URL: &url.URL{Host: authority}}
 	}
 	for _, a := range []string{"203.0.113.5:443", "github.example:443", "[2001:db8::1]:443"} {
 		if _, err := tr.upstreamFor(connect(a)); err == nil {
@@ -101,10 +104,17 @@ func TestUpstreamForOffline(t *testing.T) {
 		}
 	}
 	// A plain request names its destination in the absolute URL.
-	req := &http.Request{Method: http.MethodGet, Host: "pypi.example", URL: &url.URL{Scheme: "http", Host: "pypi.example"}}
+	req := &http.Request{RemoteAddr: client, Method: http.MethodGet, Host: "pypi.example", URL: &url.URL{Scheme: "http", Host: "pypi.example"}}
 	if _, err := tr.upstreamFor(req); err == nil {
 		t.Error("a plain request to a public host must be refused")
 	}
+	// A leg is the proxy that applies the rule itself, so it is handed on.
+	leg := &url.URL{Scheme: "http", Host: "127.0.0.1:3128"}
+	tr.routes.Store("conn", &upstreamRoute{leg: leg})
+	if up, err := tr.upstreamFor(connect("203.0.113.5:443")); err != nil || up != leg {
+		t.Errorf("routed connection: got %v, %v, want its leg", up, err)
+	}
+	tr.routes.Store("conn", &upstreamRoute{})
 	t.Setenv(offline.Env, "0")
 	if _, err := tr.upstreamFor(connect("203.0.113.5:443")); err != nil {
 		t.Errorf("offline off: %v", err)

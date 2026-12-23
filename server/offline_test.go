@@ -49,7 +49,7 @@ func TestHTTPToolProxyRefusedOffline(t *testing.T) {
 	t.Setenv("ARTEX_OFFLINE", "1")
 	s := &Server{}
 	for _, p := range []string{"http://10.0.0.5:3128", "http://127.0.0.1:8080"} {
-		tr := s.httpProxyTransport(httpExec{Proxy: p})
+		tr, _ := s.httpProxyTransport(httpToolProxy{url: p, own: p})
 		if tr == nil || tr.DialContext == nil {
 			t.Fatalf("%s: want a refusing transport, got %#v", p, tr)
 		}
@@ -61,7 +61,7 @@ func TestHTTPToolProxyRefusedOffline(t *testing.T) {
 		}
 	}
 	t.Setenv("ARTEX_OFFLINE", "0")
-	if tr := s.httpProxyTransport(httpExec{Proxy: "http://10.0.0.5:3128"}); tr == nil || tr.Proxy == nil {
+	if tr, _ := s.httpProxyTransport(httpToolProxy{url: "http://10.0.0.5:3128", own: "http://10.0.0.5:3128"}); tr == nil || tr.Proxy == nil {
 		t.Error("offline off: the per-tool proxy must be used as before")
 	}
 }

@@ -49,10 +49,21 @@ func offlineCheck(host string, upstream *url.URL) error {
 	return offline.RequireAllAllowed(ctx, host)
 }
 
-// upstreamFor is go-mitmproxy's upstream selector: the global egress proxy, or
-// nil for a direct dial. go-mitmproxy calls it before every upstream
-// connection, so an error here refuses the connection before it is opened.
+// upstreamFor is go-mitmproxy's upstream selector: the leg of a routed
+// connection (capture.go), else the global egress proxy, or nil for a direct
+// dial. go-mitmproxy calls it before every upstream connection, so an error here
+// refuses the connection before it is opened. A leg is returned unchecked: the
+// proxy behind it resolves the target and applies the offline rule at its own
+// dial (sandbox.EgressPolicy for a sandbox task, openUpstream for a pin), and
+// the name may only resolve there.
 func (t *Traffic) upstreamFor(req *http.Request) (*url.URL, error) {
+	route, err := t.route(req)
+	if err != nil {
+		return nil, err
+	}
+	if route.leg != nil {
+		return route.leg, nil
+	}
 	up := t.upstream.Load()
 	if err := offlineCheck(requestHost(req), up); err != nil {
 		return nil, err

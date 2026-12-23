@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,16 +12,51 @@ import (
 	"net/http"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"unicode/utf8"
 
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/doracpphp/artex-offline/agent"
 	"github.com/doracpphp/artex-offline/db"
 	"github.com/doracpphp/artex-offline/evidence"
+	"github.com/doracpphp/artex-offline/server/perm"
 )
 
 func (s *Server) evidenceStore() *evidence.Store {
 	return evidence.New(s.m.pg, s.m.traffic, filepath.Join(s.m.dir, "evidence"))
+}
+
+// scopedFindingRecorder extends *evidence.Store with task-scoped VerifiedScope
+// lookup over captured proxy exchanges so debrief FALSIFIED_CLAIMS citing curl,
+// WebFetch, or wire exchanges inherit exact secret-free scopes.
+type scopedFindingRecorder struct {
+	*evidence.Store
+}
+
+func (r scopedFindingRecorder) TrafficScopeForTask(ctx context.Context, taskID int64, trafficID string) (agent.VerifiedScope, bool, error) {
+	if r.Store == nil || r.Traffic == nil || r.Traffic.DB() == nil || taskID <= 0 || strings.TrimSpace(trafficID) == "" {
+		return agent.VerifiedScope{}, false, nil
+	}
+	var host, method, rawURL, reqHead string
+	var status int
+	err := r.Traffic.DB().QueryRowContext(ctx,
+		`SELECT COALESCE(e.host, ''), COALESCE(e.method, ''), COALESCE(e.url, ''), COALESCE(e.status, 0), COALESCE(b.req_head, '')
+		 FROM exchanges e
+		 LEFT JOIN exchange_bodies b ON b.id = e.id
+		 WHERE e.id = ? AND e.task_id = ?`,
+		strings.TrimSpace(trafficID), strconv.FormatInt(taskID, 10),
+	).Scan(&host, &method, &rawURL, &status, &reqHead)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return agent.VerifiedScope{}, false, nil
+		}
+		return agent.VerifiedScope{}, false, err
+	}
+	return agent.VerifiedScopeFromCapturedExchange(host, method, rawURL, reqHead, status, agent.VerifiedModeSequential), true, nil
+}
+
+func (s *Server) taskFindingRecorder() agent.FindingRecorder {
+	return scopedFindingRecorder{Store: s.evidenceStore()}
 }
 
 // Add only new optional properties; preserve edited descriptions, existing
@@ -79,15 +115,15 @@ WHERE key=$1 AND system AND NOT(COALESCE(schema->'properties','{}'::jsonb) ? $2)
 	_ = s.m.pg.SetSetting(flag, "true")
 }
 
-func (s *Server) registerFindingTraffic(mux *http.ServeMux) {
+func (s *Server) registerFindingTraffic(mux *apiMux) {
 	base := "/api/exploration/findings/{id}/traffic"
-	mux.HandleFunc("GET "+base, s.getFindingTraffic)
-	mux.HandleFunc("POST "+base, s.bindFindingTraffic)
-	mux.HandleFunc("PATCH "+base+"/{binding_id}", s.editFindingTraffic)
-	mux.HandleFunc("DELETE "+base+"/{binding_id}", s.editFindingTraffic)
-	mux.HandleFunc("PUT "+base+"/order", s.editFindingTraffic)
-	mux.HandleFunc("GET "+base+"/{binding_id}", s.getFindingTrafficDetail)
-	mux.HandleFunc("GET "+base+"/{binding_id}/body", s.getFindingTrafficBody)
+	s.handle(mux, "GET "+base, perm.Authenticated, s.getFindingTraffic)
+	s.handle(mux, "POST "+base, perm.Authenticated, s.bindFindingTraffic)
+	s.handle(mux, "PATCH "+base+"/{binding_id}", perm.Authenticated, s.editFindingTraffic)
+	s.handle(mux, "DELETE "+base+"/{binding_id}", perm.Authenticated, s.editFindingTraffic)
+	s.handle(mux, "PUT "+base+"/order", perm.Authenticated, s.editFindingTraffic)
+	s.handle(mux, "GET "+base+"/{binding_id}", perm.Authenticated, s.getFindingTrafficDetail)
+	s.handle(mux, "GET "+base+"/{binding_id}/body", perm.Authenticated, s.getFindingTrafficBody)
 }
 
 func evidenceError(w http.ResponseWriter, err error) {
@@ -174,7 +210,7 @@ func (s *Server) bindFindingTraffic(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "no traffic selected")
 		return
 	}
-	out, err := s.evidenceStore().Bind(r.Context(), id, body.Refs)
+	out, err := s.evidenceStore().BindAllowUnowned(r.Context(), id, body.Refs)
 	if err != nil {
 		evidenceError(w, err)
 		return
